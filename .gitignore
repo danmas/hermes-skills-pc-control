@@ -1,0 +1,8 @@
+# локальные артефакты запуска — не часть скилла
+*.log
+*.jpg
+state.json
+requests.log
+shot.jpg
+__pycache__/
+*.pyc
