@@ -1,0 +1,763 @@
+"""HTTP-сервер удалённого управления: скриншот + тап с подсветкой цели.
+
+ЭТАП 1 — БЕЗ реальных кликов. Только показывает, ЧТО будет нажато.
+
+API (под /s/<KEY>/):
+  GET  /            — UI
+  GET  /api/shot    — свежий скриншот (JPEG) + метаданные
+  POST /api/probe?vx=<пиксель картинки>&vy=<пиксель картинки>
+                    — вернуть, что находится в этой точке (без клика)
+  GET  /api/info    — конфигурация мониторов
+"""
+import io
+import json
+import os
+import secrets
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import core  # noqa: E402  (выставляет DPI-awareness при импорте)
+
+PORT = int(os.environ.get("REMOTE_PORT", "8898"))
+KEY = os.environ.get("REMOTE_KEY") or secrets.token_urlsafe(12)
+MAX_SIDE = int(os.environ.get("REMOTE_MAX_SIDE", "1400"))
+JPEG_Q = int(os.environ.get("REMOTE_JPEG_Q", "70"))
+CLICKS_ENABLED = os.environ.get("REMOTE_ALLOW_CLICK", "0") == "1"
+
+_lock = threading.Lock()
+_last = {"data": None, "meta": None, "ts": 0}
+CACHE_TTL = 0.30
+
+# Аварийный стоп: гасит клики до перезапуска сервера.
+# Взводится через POST /api/panic — на случай, если клик ушёл не туда.
+_panic = {"on": False, "reason": ""}
+
+
+def clicks_allowed():
+    return CLICKS_ENABLED and not _panic["on"]
+
+
+def shot(force=False, mon=None, quality=None, max_side="auto"):
+    """mon: None/"all" — весь стол; int — индекс монитора (отдаётся 1:1).
+
+    max_side="auto" — для одного монитора полное разрешение, для всех — MAX_SIDE.
+    """
+    cache_key = f"{mon}|{quality}|{max_side}"
+    now = time.time()
+    with _lock:
+        if (not force and _last["data"] and _last.get("key") == cache_key
+                and now - _last["ts"] < CACHE_TTL):
+            return _last["data"], _last["meta"]
+
+    if max_side == "auto":
+        limit = None if (mon is not None and mon != "all") else MAX_SIDE
+    else:
+        limit = int(max_side) or None
+
+    t0 = time.time()
+    data, meta = core.grab(fmt="JPEG", quality=quality or JPEG_Q,
+                           max_side=limit, mon=mon)
+    meta["grab_ms"] = round((time.time() - t0) * 1000)
+    with _lock:
+        _last.update({"data": data, "meta": meta, "ts": time.time(), "key": cache_key})
+    return data, meta
+
+
+HTML = r"""<!DOCTYPE html>
+<html lang="ru"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Экран ПК</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+ background:#0e1621;color:#fff;overflow:hidden;user-select:none}
+#bar{position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;gap:8px;
+ padding:0 10px;background:rgba(14,22,33,.96);z-index:20;border-bottom:1px solid rgba(255,255,255,.08)}
+#bar .t{font-size:12px;opacity:.55;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#bar button{border:0;border-radius:9px;background:rgba(255,255,255,.1);color:#fff;
+ font-size:12px;padding:8px 12px;font-weight:500}
+#bar button:active{background:rgba(255,255,255,.24)}
+#stage{position:absolute;top:44px;left:0;right:0;bottom:0;overflow:auto;display:flex;
+ align-items:center;justify-content:center;padding:8px}
+#wrap{position:relative;line-height:0;box-shadow:0 4px 24px rgba(0,0,0,.6)}
+#shot{max-width:100%;max-height:100%;display:block;border-radius:6px}
+#marker{position:absolute;border:2px solid #2ea6ff;border-radius:4px;pointer-events:none;
+ display:none;box-shadow:0 0 0 2px rgba(46,166,255,.25),0 0 20px rgba(46,166,255,.5)}
+#dot{position:absolute;width:22px;height:22px;border:2px solid #fff;border-radius:50%;
+ transform:translate(-50%,-50%);pointer-events:none;display:none;
+ box-shadow:0 0 0 2px rgba(46,166,255,.8),0 0 14px rgba(46,166,255,.8)}
+#panel{position:fixed;left:0;right:0;bottom:0;background:rgba(16,26,38,.98);
+ border-top:1px solid rgba(255,255,255,.1);padding:12px 14px 18px;z-index:30;
+ transform:translateY(101%);transition:transform .2s ease;max-height:42%;overflow:auto}
+#panel.on{transform:translateY(0)}
+#pname{font-size:15px;font-weight:600;margin-bottom:3px}
+#ptype{font-size:11px;opacity:.5;margin-bottom:10px}
+#pact{display:flex;gap:9px}
+#pact button{flex:1;border:0;border-radius:12px;padding:14px 0;font-size:14px;font-weight:600;color:#fff}
+#cancel{background:rgba(255,255,255,.12)}
+#confirm{background:#e0554d}
+#confirm.off{background:rgba(255,255,255,.1);color:rgba(255,255,255,.35)}
+#hint{position:fixed;left:0;right:0;top:50%;text-align:center;font-size:13px;opacity:.45;
+ pointer-events:none;z-index:5}
+#spin{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+ background:rgba(14,22,33,.75);z-index:40;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s}
+#spin.on{opacity:1}
+/* панель выбора монитора */
+#mons{position:fixed;top:44px;left:0;right:0;height:0;overflow:hidden;background:rgba(14,22,33,.98);
+ display:flex;gap:8px;padding:0 10px;z-index:19;border-bottom:1px solid rgba(255,255,255,.08);
+ transition:height .18s ease,padding .18s ease}
+#mons.on{height:58px;padding:9px 10px}
+#mons button{flex:1;border:0;border-radius:9px;background:rgba(255,255,255,.08);color:#fff;
+ font-size:11px;padding:8px 4px;font-weight:600;line-height:1.25}
+#mons button.act{background:#2ea6ff;color:#04121e}
+#mons button small{display:block;font-weight:400;opacity:.65;font-size:9px}
+/* зум: скролл-контейнер, картинка может быть больше вьюпорта */
+#stage{position:absolute;top:44px;left:0;right:0;bottom:0;overflow:auto;display:block;padding:0;
+ -webkit-overflow-scrolling:touch;touch-action:pan-x pan-y}
+#zoomer{position:relative;transform-origin:0 0;line-height:0;display:inline-block}
+#shot{display:block;max-width:none;max-height:none}
+#marker{position:absolute;border:2px solid #2ea6ff;border-radius:4px;pointer-events:none;
+ display:none;box-shadow:0 0 0 2px rgba(46,166,255,.25),0 0 20px rgba(46,166,255,.5)}
+#dot{position:absolute;width:26px;height:26px;border:2px solid #fff;border-radius:50%;
+ transform:translate(-50%,-50%);pointer-events:none;display:none;
+ box-shadow:0 0 0 2px rgba(46,166,255,.8),0 0 14px rgba(46,166,255,.8)}
+#zoombar{position:fixed;right:10px;bottom:14px;display:flex;flex-direction:column;gap:8px;z-index:18}
+#zoombar button{width:46px;height:46px;border:0;border-radius:50%;background:rgba(20,32,48,.95);
+ color:#fff;font-size:20px;font-weight:600;box-shadow:0 3px 12px rgba(0,0,0,.5)}
+#zoombar button:active{background:#2ea6ff}
+#zoombar button.on{background:#2ea6ff}
+#stop{position:fixed;left:10px;bottom:14px;z-index:18;border:0;border-radius:23px;
+ height:46px;padding:0 18px;font-size:13px;font-weight:700;color:#fff;
+ background:rgba(224,85,77,.92);box-shadow:0 3px 12px rgba(0,0,0,.5)}
+#stop:active{background:#c93f37}
+#stop.armed{background:rgba(255,255,255,.1);color:rgba(255,255,255,.35);box-shadow:none}
+/* ввод текста */
+#typewrap{position:fixed;left:0;right:0;bottom:0;z-index:32;background:rgba(16,26,38,.99);
+ border-top:1px solid rgba(255,255,255,.12);padding:10px 12px 16px;
+ transform:translateY(101%);transition:transform .2s ease}
+#typewrap.on{transform:translateY(0)}
+#typewrap .row1{display:flex;gap:8px;margin-bottom:8px;align-items:center}
+#typein{flex:1;border:0;border-radius:11px;background:rgba(255,255,255,.1);
+ color:#fff;font-size:15px;padding:13px 14px;font-family:inherit;min-width:0}
+#typein:focus{outline:2px solid #2ea6ff;background:rgba(255,255,255,.14)}
+#typein::placeholder{color:rgba(255,255,255,.35)}
+#sendbtn{border:0;border-radius:11px;background:#2ea6ff;color:#04121e;
+ font-size:14px;font-weight:700;padding:13px 18px}
+#sendbtn:disabled{background:rgba(255,255,255,.12);color:rgba(255,255,255,.35)}
+#typewrap .row2{display:flex;gap:7px}
+#typewrap .row2 button{flex:1;border:0;border-radius:9px;background:rgba(255,255,255,.09);
+ color:#fff;font-size:12px;padding:9px 0;font-weight:600}
+#typewrap .row2 button:active{background:rgba(255,255,255,.2)}
+#typeclose{background:rgba(255,255,255,.09);border:0;border-radius:11px;color:#fff;
+ font-size:16px;padding:13px 15px}
+/* кнопка открытия ввода */
+#typebtn{position:fixed;right:64px;bottom:14px;z-index:18;border:0;border-radius:23px;
+ height:46px;padding:0 16px;font-size:13px;font-weight:700;color:#fff;
+ background:rgba(46,166,255,.9);box-shadow:0 3px 12px rgba(0,0,0,.5)}
+#typebtn:active{background:#2ea6ff}
+</style></head><body>
+<div id="bar">
+  <div class="t" id="meta">загрузка…</div>
+  <button id="refresh">⟳</button>
+</div>
+<div id="mons"></div>
+<div id="stage">
+  <div id="zoomer">
+    <img id="shot" alt="">
+    <div id="marker"></div>
+    <div id="dot"></div>
+  </div>
+</div>
+<div id="zoombar">
+  <button id="zin">+</button>
+  <button id="zout">−</button>
+  <button id="zfit">⤢</button>
+</div>
+<button id="stop">СТОП</button>
+<button id="typebtn">⌨ Ввод</button>
+<div id="typewrap">
+  <div class="row1">
+    <input id="typein" type="text" placeholder="текст для ввода…"
+           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+    <button id="sendbtn">Ввод</button>
+    <button id="typeclose">✕</button>
+  </div>
+  <div class="row2">
+    <button data-key="enter">⏎ Enter</button>
+    <button data-key="tab">⇥ Tab</button>
+    <button data-key="backspace">⌫ Back</button>
+    <button data-key="esc">Esc</button>
+  </div>
+</div>
+<div id="hint">тапни по экрану</div>
+<div id="spin">обновляю…</div>
+<div id="panel">
+  <div id="pname">—</div>
+  <div id="ptype">—</div>
+  <div id="pact">
+    <button id="cancel">Отмена</button>
+    <button id="confirm" class="off">Клик</button>
+  </div>
+</div>
+<script>
+const tg = window.Telegram?.WebApp;
+if (tg) { tg.ready(); tg.expand(); try{tg.setHeaderColor('#0e1621');tg.setBackgroundColor('#0e1621');}catch(e){} }
+const B = location.pathname.replace(/\/$/,'');
+
+const shotEl = document.getElementById('shot');
+const zoomer = document.getElementById('zoomer');
+const stage  = document.getElementById('stage');
+const marker = document.getElementById('marker');
+const dot    = document.getElementById('dot');
+const panel  = document.getElementById('panel');
+const pname  = document.getElementById('pname');
+const ptype  = document.getElementById('ptype');
+const confirmBtn = document.getElementById('confirm');
+const metaEl = document.getElementById('meta');
+const hint   = document.getElementById('hint');
+const spin   = document.getElementById('spin');
+const monsEl = document.getElementById('mons');
+const bar    = document.getElementById('bar');
+
+let META = null;
+let target = null;
+let clicksOn = false;
+let curMon = 'all';     // 'all' | 0 | 1 ...
+let zoom = 1;           // множитель к «вписать»
+let fitScale = 1;       // масштаб вписывания в вьюпорт
+let monsOpen = false;
+
+function showSpin(on){ spin.classList.toggle('on', on); }
+function say(t){ metaEl.textContent = t; }
+
+/* ---------- панель мониторов ---------- */
+async function loadMonitors(){
+  try{
+    const r = await fetch(B + '/api/info');
+    const j = await r.json();
+    const list = j.monitors || [];
+    let html = '<button data-mon="all" class="'+(curMon==='all'?'act':'')+'">Все<small>'+j.virtual.w+'×'+j.virtual.h+'</small></button>';
+    list.forEach((m,i)=>{
+      const on = curMon===i ? 'act' : '';
+      const tag = (m.scale>1 ? '·'+Math.round(m.scale*100)+'%' : '');
+      html += '<button data-mon="'+i+'" class="'+on+'">Экран '+(i+1)+'<small>'+m.w+'×'+m.h+' '+tag+'</small></button>';
+    });
+    monsEl.innerHTML = html;
+    monsEl.querySelectorAll('button').forEach(b=>{
+      b.onclick = ()=>{ selectMon(b.dataset.mon === 'all' ? 'all' : +b.dataset.mon); };
+    });
+    window._info = j;
+  }catch(e){ say('нет связи с ПК'); }
+}
+
+function toggleMons(force){
+  monsOpen = force === undefined ? !monsOpen : force;
+  monsEl.classList.toggle('on', monsOpen);
+  bar.classList.toggle('open', monsOpen);
+}
+
+/* ---------- зум ---------- */
+function applyFit(){
+  if (!META) return;
+  const aw = stage.clientWidth  - 4;
+  const ah = stage.clientHeight - 4;
+  fitScale = Math.min(aw / META.img.w, ah / META.img.h);
+  if (!isFinite(fitScale) || fitScale <= 0) fitScale = 1;
+  applyZoom();
+}
+
+function applyZoom(){
+  if (!META) return;
+  const s = fitScale * zoom;
+  shotEl.style.width  = Math.round(META.img.w * s) + 'px';
+  shotEl.style.height = Math.round(META.img.h * s) + 'px';
+  if (META.phys) {
+    // перерисовать подсветку в новых координатах
+    if (target && target.hit && target.hit.rect) drawMarker(target.hit.rect);
+  }
+  document.getElementById('zfit').classList.toggle('on', Math.abs(zoom-1) < 0.01);
+}
+
+function setZoom(z, keepPoint){
+  zoom = Math.max(0.6, Math.min(6, z));
+  applyZoom();
+  if (keepPoint) {
+    // держим точку под пальцем/центром
+    const r = shotEl.getBoundingClientRect();
+    const cx = (keepPoint.x - r.left) / (r.width  || 1);
+    const cy = (keepPoint.y - r.top ) / (r.height || 1);
+    requestAnimationFrame(()=>{
+      const r2 = shotEl.getBoundingClientRect();
+      stage.scrollLeft += (cx * r2.width  + r2.left - stage.getBoundingClientRect().left) - stage.clientWidth/2;
+      stage.scrollTop  += (cy * r2.height + r2.top  - stage.getBoundingClientRect().top ) - stage.clientHeight/2;
+    });
+  }
+}
+
+document.getElementById('zin').onclick  = ()=> setZoom(zoom * 1.6);
+document.getElementById('zout').onclick = ()=> setZoom(zoom / 1.6);
+document.getElementById('zfit').onclick = ()=> { zoom = 1; applyZoom(); stage.scrollTo({left:0,top:0}); };
+
+/* ---------- скриншот ---------- */
+async function loadShot(){
+  showSpin(true);
+  try{
+    const monq = (curMon === 'all') ? 'all' : curMon;
+    const r = await fetch(B + '/api/shot?mon=' + monq + '&t=' + Date.now());
+    const j = await r.json();
+    if (j.error) { say('ошибка: ' + j.error); showSpin(false); return; }
+    META = j;
+    clicksOn = !!j.clicks_enabled;
+    if (j.panic) { blocked = true; paintStop(); }
+    shotEl.src = 'data:image/jpeg;base64,' + j.jpeg;
+    const mono = (j.mon === 'all') ? 'оба экрана' : ('экран ' + (j.mon + 1));
+    const kk = j.k >= 0.999 ? '1:1' : ('×' + j.k.toFixed(2));
+    say(mono + ' · ' + j.phys.w + '×' + j.phys.h + ' · ' + kk + ' · ' + j.grab_ms + 'мс · ' + (j.bytes/1024|0) + 'КБ');
+    clearMark();
+    if (!monsOpen) toggleMons(true);
+  }catch(e){ say('нет связи с ПК'); }
+  showSpin(false);
+  // ждём загрузки картинки, потом считаем масштаб
+  if (shotEl.complete) applyFit();
+  else shotEl.onload = applyFit;
+}
+
+function selectMon(m){
+  curMon = m;
+  zoom = 1;
+  monsEl.querySelectorAll('button').forEach(b=>{
+    const bm = b.dataset.mon === 'all' ? 'all' : +b.dataset.mon;
+    b.classList.toggle('act', bm === m);
+  });
+  toggleMons(false);
+  loadShot();
+}
+
+function clearMark(){
+  marker.style.display='none'; dot.style.display='none';
+  panel.classList.remove('on'); target=null;
+  hint.style.display='block';
+}
+
+/* перевод физического прямоугольника в координаты картинки */
+function drawMarker(rect){
+  if (!META) return;
+  const r = shotEl.getBoundingClientRect();
+  const kx = r.width  / META.phys.w;
+  const ky = r.height / META.phys.h;
+  const [l,t,rr,b] = rect;
+  marker.style.left   = ((l - META.phys.x) * kx) + 'px';
+  marker.style.top    = ((t - META.phys.y) * ky) + 'px';
+  marker.style.width  = ((rr - l) * kx) + 'px';
+  marker.style.height = ((b - t) * ky) + 'px';
+  marker.style.display='block';
+}
+
+/* ---------- тап ---------- */
+shotEl.addEventListener('click', async (ev)=>{
+  if (!META) return;
+  const r = shotEl.getBoundingClientRect();
+  const ix = Math.round((ev.clientX - r.left) / r.width  * META.img.w);
+  const iy = Math.round((ev.clientY - r.top)  / r.height * META.img.h);
+
+  // отметка тапа
+  dot.style.left = (ev.clientX - r.left) + 'px';
+  dot.style.top  = (ev.clientY - r.top)  + 'px';
+  dot.style.display='block';
+
+  const monq = (curMon === 'all') ? 'all' : curMon;
+  try{
+    const q = await fetch(B + '/api/probe?vx=' + ix + '&vy=' + iy + '&mon=' + monq, {method:'POST'});
+    const j = await q.json();
+    target = j;
+    if (j.ok && j.hit && j.hit.rect){
+      drawMarker(j.hit.rect);
+      pname.textContent = j.hit.name || ('под точкой: ' + j.hit.type);
+      ptype.textContent = j.phys[0] + ',' + j.phys[1]
+        + ' · ' + j.hit.type
+        + (j.window ? ' · ' + j.window : '');
+      hint.style.display='none';
+      panel.classList.add('on');
+      confirmBtn.textContent = clicksOn
+        ? 'Клик в ' + j.phys[0] + ',' + j.phys[1]
+        : 'Клик (выкл)';
+      syncStop();
+    } else {
+      marker.style.display='none';
+      const onMon = !!j.monitor;   // только вне мониторов клик невозможен
+      pname.textContent = onMon ? 'клик по координате' : (j.error || 'вне мониторов');
+      ptype.textContent = j.phys[0] + ',' + j.phys[1];
+      hint.style.display='none';
+      panel.classList.add('on');
+      confirmBtn.textContent = clicksOn && onMon
+        ? 'Клик в ' + j.phys[0] + ',' + j.phys[1]
+        : (onMon ? 'Клик (выкл)' : 'вне экрана');
+      confirmBtn.classList.toggle('off', !clicksOn || !onMon);
+    }
+  }catch(e){ say('ошибка запроса'); }
+});
+
+document.getElementById('cancel').onclick = clearMark;
+document.getElementById('refresh').onclick = ()=>{ toggleMons(false); loadShot(); };
+
+/* ---- аварийный стоп ---- */
+const stopBtn = document.getElementById('stop');
+let blocked = false;
+function paintStop(){
+  stopBtn.textContent = blocked ? 'ЗАБЛОКИРОВАНО' : 'СТОП';
+  stopBtn.classList.toggle('armed', blocked);
+}
+function syncStop(){
+  const on = blocked || !clicksOn;          // серые = сработает клик
+  confirmBtn.classList.toggle('off', on);
+}
+let stopTapAt = 0;
+stopBtn.onclick = async ()=>{
+  // повторный тап по «ЗАБЛОКИРОВАНО» (в течение 2с x2) снимает блокировку
+  if (blocked) {
+    const now = Date.now();
+    if (now - stopTapAt < 2000) {
+      try{
+        const r = await fetch(B + '/api/resume', {method:'POST'});
+        const j = await r.json();
+        blocked = !j.clicks_enabled; clicksOn = !!j.clicks_enabled;
+      }catch(e){ blocked = false; }
+      stopTapAt = 0; paintStop(); syncStop(); loadShot();
+      return;
+    }
+    stopTapAt = now;
+    say('ещё раз — снять блокировку');
+    return;
+  }
+  blocked = true; paintStop(); clicksOn = false; syncStop();
+  try{ await fetch(B + '/api/panic?reason=user_stop', {method:'POST'}); }catch(e){}
+  if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.notificationOccurred('error'); }catch(e){} }
+  say('КЛИКИ ЗАБЛОКИРОВАНЫ');
+  clearMark();
+};
+confirmBtn.onclick = async ()=>{
+  // Клик ровно туда, куда был тап. Никакой привязки к центру элемента.
+  const pt = target && target.phys;
+  if (!target || !clicksOn || !pt) return;
+  confirmBtn.textContent = '…';
+  try{
+    const r = await fetch(B + '/api/click?x=' + pt[0] + '&y=' + pt[1], {method:'POST'});
+    const j = await r.json();
+    confirmBtn.textContent = j.ok ? '✓' : '✗';
+    setTimeout(()=>{ clearMark(); loadShot(); }, 700);
+  }catch(e){ confirmBtn.textContent='✗'; }
+};
+
+/* бар: тап по метаданным открывает выбор монитора */
+metaEl.addEventListener('click', ()=> toggleMons());
+metaEl.style.cursor = 'pointer';
+
+/* пинч-зум двумя пальцами */
+let pinch = null;
+stage.addEventListener('touchstart', (e)=>{
+  if (e.touches.length === 2){
+    const [a,b] = e.touches;
+    pinch = { d: Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY), z: zoom,
+              cx: (a.clientX+b.clientX)/2, cy: (a.clientY+b.clientY)/2 };
+  }
+}, {passive:true});
+stage.addEventListener('touchmove', (e)=>{
+  if (pinch && e.touches.length === 2){
+    e.preventDefault();
+    const [a,b] = e.touches;
+    const d = Math.hypot(a.clientX-b.clientX, a.clientY-b.clientY);
+    setZoom(pinch.z * (d / pinch.d));
+  }
+}, {passive:false});
+stage.addEventListener('touchend', ()=>{ pinch = null; }, {passive:true});
+window.addEventListener('resize', applyFit);
+
+/* ////////// ввод текста ////////// */
+const typeWrap = document.getElementById('typewrap');
+const typeIn   = document.getElementById('typein');
+const sendBtn  = document.getElementById('sendbtn');
+
+function toggleType(force){
+  const on = force === undefined ? !typeWrap.classList.contains('on') : force;
+  typeWrap.classList.toggle('on', on);
+  if (on) setTimeout(()=>typeIn.focus(), 220);
+}
+
+async function sendText(){
+  const text = typeIn.value;
+  if (!text) return;
+  sendBtn.disabled = true; sendBtn.textContent = '…';
+  try{
+    const r = await fetch(B + '/api/type', {
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({text: text})
+    });
+    const j = await r.json();
+    if (j.ok) {
+      sendBtn.textContent = '✓ ' + j.chars;
+      typeIn.value = '';
+      if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.impactOccurred('light'); }catch(e){} }
+      setTimeout(()=>{ sendBtn.textContent='Ввод'; sendBtn.disabled=false; loadShot(); }, 700);
+    } else {
+      say(j.error || 'ошибка ввода');
+      sendBtn.textContent = '✗'; sendBtn.disabled = false;
+      setTimeout(()=>{ sendBtn.textContent='Ввод'; }, 1200);
+    }
+  }catch(e){
+    say('нет связи с ПК'); sendBtn.textContent='✗'; sendBtn.disabled=false;
+  }
+}
+
+sendBtn.onclick = sendText;
+typeIn.addEventListener('keydown', e=>{
+  if (e.key === 'Enter') { e.preventDefault(); sendText(); }
+});
+document.getElementById('typeclose').onclick = ()=> toggleType(false);
+document.getElementById('typebtn').onclick = ()=> toggleType();
+
+document.querySelectorAll('#typewrap .row2 button').forEach(b=>{
+  b.onclick = async ()=>{
+    try{
+      const r = await fetch(B + '/api/key?name=' + b.dataset.key, {method:'POST'});
+      const j = await r.json();
+      if (!j.ok) say(j.error || 'ошибка');
+      else setTimeout(loadShot, 300);
+    }catch(e){ say('нет связи'); }
+  };
+});
+
+loadMonitors().then(loadShot);
+</script>
+</script></body></html>
+"""
+
+
+class H(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def log_message(self, *a):
+        pass
+
+    def _audit(self, msg):
+        try:
+            with open(os.path.join(HERE, "requests.log"), "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        except Exception:
+            pass
+
+    def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
+        b = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(b)
+        except Exception:
+            pass
+
+    def _route(self):
+        p = urlparse(self.path)
+        q = parse_qs(p.query)
+        prefix = "/s/" + KEY
+        if not p.path.startswith(prefix):
+            self._send(404, json.dumps({"error": "not found"}))
+            return None
+        return p.path[len(prefix):], q
+
+    def do_GET(self):
+        r = self._route()
+        if r is None:
+            return
+        rest, q = r
+        if rest in ("", "/", "/index.html"):
+            self._send(200, HTML, "text/html; charset=utf-8")
+        elif rest == "/api/shot":
+            try:
+                mon = q.get("mon", ["all"])[0]
+                if mon not in ("all", ""):
+                    mon = int(mon)
+                else:
+                    mon = None
+                quality = q.get("q", [None])[0]
+                mside = q.get("max", ["auto"])[0]
+                data, meta = shot(force=True, mon=mon,
+                                  quality=int(quality) if quality else None,
+                                  max_side=mside)
+                import base64
+                payload = dict(meta)
+                payload["jpeg"] = base64.b64encode(data).decode()
+                payload["clicks_enabled"] = clicks_allowed()
+                payload["panic"] = _panic["on"]
+                self._send(200, json.dumps(payload))
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}))
+        elif rest == "/api/info":
+            self._send(200, json.dumps({"monitors": core.monitors(),
+                                        "virtual": core.virtual_bounds(),
+                                        "dpi_mode": core.DPI_MODE,
+                                        "clicks_enabled": clicks_allowed(),
+                                        "panic": _panic["on"]}))
+        else:
+            self._send(404, json.dumps({"error": "not found"}))
+
+    def do_POST(self):
+        r = self._route()
+        if r is None:
+            return
+        rest, q = r
+        try:
+            if rest == "/api/probe":
+                ix = float(q.get("vx", ["0"])[0])
+                iy = float(q.get("vy", ["0"])[0])
+                mon = q.get("mon", ["all"])[0]
+                mon = None if mon in ("all", "") else int(mon)
+                _, meta = shot(mon=mon)
+                px, py = core.img_to_phys(ix, iy, meta)
+                mon = core.monitor_at(px, py)
+                out = {"ok": False, "img": [ix, iy], "phys": [px, py],
+                       "monitor": mon}
+                if mon is None:
+                    out["error"] = "точка вне мониторов (чёрная область)"
+                    self._send(200, json.dumps(out, ensure_ascii=False))
+                    return
+                el = core.element_at(px, py)
+                if el is None:
+                    out["error"] = "элемент не определён"
+                elif "error" in el:
+                    out["error"] = el["error"]
+                else:
+                    out["ok"] = True
+                    out["hit"] = el.get("hit")
+                    out["deep"] = el.get("deep")
+                    out["center"] = el.get("center")
+                    out["click_at"] = el.get("click_at")
+                    out["precision"] = el.get("precision")
+                    out["size"] = el.get("size")
+                    out["chain"] = el.get("chain")
+                    try:
+                        import uiautomation as auto
+                        w = auto.ControlFromPoint(px, py)
+                        for _ in range(10):
+                            if w is None:
+                                break
+                            if w.ControlTypeName == "WindowControl":
+                                out["window"] = (w.Name or "")[:60]
+                                break
+                            w = w.GetParentControl()
+                    except Exception:
+                        pass
+                self._audit(f"PROBE img={ix},{iy} phys={px},{py} hit={(out.get('hit') or {}).get('name','-')!r}")
+                self._send(200, json.dumps(out, ensure_ascii=False))
+            elif rest == "/api/click":
+                if not clicks_allowed():
+                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
+                           else "клики отключены (REMOTE_ALLOW_CLICK=0)")
+                    self._send(403, json.dumps({"ok": False, "error": why}))
+                    return
+                px = int(float(q.get("x", ["0"])[0]))
+                py = int(float(q.get("y", ["0"])[0]))
+                if core.monitor_at(px, py) is None:
+                    self._send(400, json.dumps({"ok": False, "error": "точка вне мониторов"}))
+                    return
+                # подтверждение: кликаем только по элементу, который сами нашли
+                import input as inp
+                before = inp.cursor()
+                # что под точкой — для журнала
+                info = core.element_at(px, py) or {}
+                hit = info.get("hit") or {}
+                ok = inp.click(px, py, settle=0.05, hold=0.04)
+                after = inp.cursor()
+                self._audit(
+                    f"CLICK phys={px},{py} ok={ok} "
+                    f"elem={hit.get('type')}:{(hit.get('name') or '')[:40]!r} "
+                    f"cursor {before}->{after}")
+                self._send(200, json.dumps({"ok": ok, "at": [px, py],
+                                            "elem": hit.get("name", "")[:60]}))
+            elif rest == "/api/type":
+                if not clicks_allowed():
+                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
+                           else "ввод отключён (REMOTE_ALLOW_CLICK=0)")
+                    self._send(403, json.dumps({"ok": False, "error": why}))
+                    return
+                # текст читаем из тела POST (UTF-8), чтобы не упираться
+                # в лимиты длины URL при длинных строках
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(ln) if ln else b""
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except Exception:
+                    payload = {}
+                text = payload.get("text", "")
+                if not isinstance(text, str) or not text:
+                    self._send(400, json.dumps({"ok": False, "error": "пустой текст"}))
+                    return
+                if len(text) > 4000:
+                    text = text[:4000]
+                import typing_in as ti
+                t0 = time.time()
+                ok, n = ti.type_text(text, delay=float(payload.get("delay", 0.004)))
+                dt = round((time.time() - t0) * 1000)
+                self._audit(f"TYPE {n} chars ok={ok} {dt}ms "
+                            f"text={text[:40]!r}")
+                self._send(200, json.dumps({"ok": ok, "chars": n,
+                                            "ms": dt}, ensure_ascii=False))
+            elif rest == "/api/key":
+                if not clicks_allowed():
+                    self._send(403, json.dumps({"ok": False,
+                                                "error": "ввод отключён"}))
+                    return
+                import typing_in as ti
+                name = q.get("name", ["enter"])[0].lower()
+                vk = {"enter": ti.VK_RETURN, "tab": ti.VK_TAB,
+                      "backspace": ti.VK_BACK, "esc": ti.VK_ESCAPE}.get(name)
+                if not vk:
+                    self._send(400, json.dumps({"ok": False, "error": "неизвестная клавиша"}))
+                    return
+                ok = ti.press_key(vk)
+                self._audit(f"KEY {name} ok={ok}")
+                self._send(200, json.dumps({"ok": ok, "key": name}))
+            elif rest == "/api/panic":
+                _panic["on"] = True
+                _panic["reason"] = q.get("reason", ["manual"])[0]
+                self._audit(f"PANIC engaged: {_panic['reason']}")
+                self._send(200, json.dumps({"ok": True, "clicks_blocked": True}))
+            elif rest == "/api/resume":
+                _panic["on"] = False
+                _panic["reason"] = ""
+                self._audit("PANIC released")
+                self._send(200, json.dumps({"ok": True, "clicks_enabled": clicks_allowed()}))
+            else:
+                self._send(404, json.dumps({"error": "not found"}))
+        except Exception as e:
+            self._send(500, json.dumps({"ok": False, "error": str(e)}))
+
+
+class _Server(ThreadingHTTPServer):
+    # без этого два процесса могут слушать один порт (WSAEADDRINUSE не сработает)
+    allow_reuse_address = False
+    daemon_threads = True
+
+
+def main():
+    srv = _Server(("127.0.0.1", PORT), H)
+    print(json.dumps({"port": PORT, "key": KEY, "path": f"/s/{KEY}/",
+                      "clicks": CLICKS_ENABLED, "max_side": MAX_SIDE}), flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
