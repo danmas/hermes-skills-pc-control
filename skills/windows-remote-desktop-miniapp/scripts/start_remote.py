@@ -11,10 +11,10 @@
      "max_side": 1400, "jpeg_quality": 70, "allow_click": true,
      "tunnel": "pinggy"}
 
-Почему по умолчанию pinggy, а не cloudflared: на этой машине провайдер
+Почему по умолчанию pinggy, а не CF-туннель: на этой машине провайдер
 режет трафик к argotunnel.com — коннектор регистрируется, но edge отдаёт
 ошибку 1033 и запросы не доходят до origin
-(cloudflared_tunnel_total_requests = 0). SSH-туннель на 443 проходит.
+(запросов в CF-метриках коннектора = 0). SSH-туннель на 443 проходит.
 Переключение: "tunnel": "pinggy" | "cloudflare".
 """
 import json
