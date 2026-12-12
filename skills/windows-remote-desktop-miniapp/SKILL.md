@@ -300,6 +300,22 @@ ssh -o StrictHostKeyChecking=accept-new -p 443 -R 0:127.0.0.1:PORT a.pinggy.io
 
 ### Сначала проверь, что отдал start_remote.py
 
+⚠️ **`getChatMenuButton` без `chat_id` возвращает ПУСТОЙ url — это не поломка.**
+Установленная на чат кнопка живёт отдельно от дефолтной. Проверять строго с `chat_id`
+из `config.json`, иначе увидишь `''` и решишь, что кнопка не встала:
+
+```python
+q = urllib.parse.urlencode({'chat_id': cfg['chat_id']})
+r = json.load(urllib.request.urlopen(
+    f'https://api.telegram.org/bot{tok}/getChatMenuButton?{q}', timeout=20))
+url = (r.get('result') or {}).get('web_app', {}).get('url', '')
+# сравнить с state.json['app_url'] — должны совпасть
+```
+
+Токен читать из `HOME/.env` (`C:\Users\<user>\AppData\Local\hermes\.env`), а **не** из
+папки проекта: `start_remote.py` берёт его через `bot_token()` из `HOME`, файла `.env`
+рядом со скриптами нет.
+
 Скрипт может подставить в `state.json` и в кнопку Telegram **не тот URL** — регулярка ловит баннер `https://www.cloudflare.com` из лога. Проверять всегда:
 
 ```bash
