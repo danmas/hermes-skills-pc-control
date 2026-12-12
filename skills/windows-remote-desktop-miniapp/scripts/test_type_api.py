@@ -17,9 +17,19 @@ u = ctypes.windll.user32
 gdi = ctypes.windll.gdi32
 k32 = ctypes.windll.kernel32
 
-B = "http://127.0.0.1:%s/s/%s" % (
-    os.environ.get("REMOTE_PORT", "8898"),
-    os.environ.get("REMOTE_KEY", "CHANGE_ME"))
+# адрес тестового сервера — из config.json рядом со скриптами
+_CFG = {}
+_cp = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                   "scripts", "config.json")
+if not os.path.exists(_cp):
+    _cp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+if os.path.exists(_cp):
+    try:
+        _CFG = json.load(open(_cp, encoding="utf-8")) or {}
+    except Exception:
+        _CFG = {}
+B = "http://127.0.0.1:%s/s/%s" % (_CFG.get("port", 8898),
+                                  _CFG.get("route", "CHANGE_ME"))
 
 TEXTS = [
     ("латиница",     "Hello World 123"),

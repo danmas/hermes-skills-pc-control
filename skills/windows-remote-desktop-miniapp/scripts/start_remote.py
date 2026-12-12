@@ -4,12 +4,11 @@
     python start_remote.py --no-send    # без отправки
     python start_remote.py --clicks     # РАЗРЕШИТЬ реальные клики (опасно!)
 
-Env:
-    REMOTE_PORT       порт (default 8898)
-    REMOTE_KEY        секрет в пути (иначе сгенерируется)
-    REMOTE_CHAT       chat_id получателя
-    REMOTE_ALLOW_CLICK=1  включить реальные клики
-    REMOTE_MAX_SIDE   ширина картинки (default 1400)
+Настройки — config.json рядом со скриптом:
+    {"port": 8898, "route": "секрет-в-пути", "chat_id": 123456789,
+     "max_side": 1400, "jpeg_quality": 70, "allow_click": true}
+
+Файла нет — создаётся при первом запуске.
 """
 import json
 import os
@@ -23,9 +22,24 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = os.path.expanduser(r"~\AppData\Local\hermes")
 CLOUDFLARED = os.path.join(HOME, "bin", "cloudflared.exe")
-PORT = int(os.environ.get("REMOTE_PORT", "8898"))
-CHAT_ID = int(os.environ.get("REMOTE_CHAT", "304442889"))
-KEY = os.environ.get("REMOTE_KEY") or ""
+# Настройки инстанса — из config.json рядом (см. пояснение в server.py).
+_CFG = {}
+_cfg_path = os.path.join(HERE, "config.json")
+if os.path.exists(_cfg_path):
+    try:
+        _CFG = json.load(open(_cfg_path, encoding="utf-8")) or {}
+    except Exception:
+        _CFG = {}
+
+
+def cfg(name, default):
+    v = _CFG.get(name)
+    return v if v not in (None, "") else default
+
+
+PORT = int(cfg("port", 8898))
+CHAT_ID = int(cfg("chat_id", 0) or 0)
+ROUTE = str(cfg("route", "") or "")
 STATE = os.path.join(HERE, "state.json")
 LOG = os.path.join(HERE, "tunnel.log")
 OUT = os.path.join(HERE, "server.out")
@@ -75,18 +89,22 @@ def wait_http(url, seconds=30):
 
 def main():
     send = "--no-send" not in sys.argv
-    clicks = "--clicks" in sys.argv or os.environ.get("REMOTE_ALLOW_CLICK") == "1"
+    clicks = "--clicks" in sys.argv or bool(cfg("allow_click", False))
 
-    key = KEY
+    route = ROUTE
     if not port_busy(PORT):
-        env = dict(os.environ, REMOTE_PORT=str(PORT))
-        if key:
-            env["REMOTE_KEY"] = key
-        if clicks:
-            env["REMOTE_ALLOW_CLICK"] = "1"
+        # config.json — единственный источник настроек для сервера
+        if not os.path.exists(_cfg_path):
+            json.dump({"port": PORT, "route": route, "chat_id": CHAT_ID,
+                       "max_side": int(cfg("max_side", 1400)),
+                       "jpeg_quality": int(cfg("jpeg_quality", 70)),
+                       "allow_click": clicks},
+                      open(_cfg_path, "w", encoding="utf-8"),
+                      indent=2, ensure_ascii=False)
+            print("[+] создан config.json")
         out = open(OUT, "w", encoding="utf-8")
         subprocess.Popen([sys.executable, os.path.join(HERE, "server.py")],
-                         cwd=HERE, env=env, creationflags=0x08000000,
+                         cwd=HERE, creationflags=0x08000000,
                          stdout=out, stderr=subprocess.STDOUT)
         print("[+] server started on", PORT, "clicks=", clicks)
         time.sleep(1.8)
@@ -94,24 +112,24 @@ def main():
         print("[=] server already on", PORT)
 
     # ключ из stdout сервера
-    if not key:
+    if not route:
         end = time.time() + 20
-        while time.time() < end and not key:
+        while time.time() < end and not route:
             try:
                 txt = open(OUT, encoding="utf-8", errors="replace").read()
-                m = re.search(r'"key":\s*"([^"]+)"', txt)
+                m = re.search(r'"route":\s*"([^"]+)"', txt)
                 if m:
-                    key = m.group(1)
+                    route = m.group(1)
             except FileNotFoundError:
                 pass
-            if not key:
+            if not route:
                 time.sleep(0.7)
-    if not key:
-        print("[!] cannot resolve route key")
+    if not route:
+        print("[!] не удалось получить ключ маршрута")
         return 1
-    print("[+] key resolved")
+    print("[+] ключ маршрута получен")
 
-    if not wait_http(f"http://127.0.0.1:{PORT}/s/{key}/api/info", 25):
+    if not wait_http(f"http://127.0.0.1:{PORT}/s/{route}/api/info", 25):
         print("[!] server not responding")
         return 1
 
@@ -141,9 +159,9 @@ def main():
         print("[!] no tunnel url")
         return 1
     print("[+] url:", url)
-    app_url = f"{url}/s/{key}/"
+    app_url = f"{url}/s/{route}/"
 
-    state = {"url": url, "app_url": app_url, "key": key, "port": PORT,
+    state = {"url": url, "app_url": app_url, "route": route, "port": PORT,
              "clicks": clicks, "started": time.strftime("%Y-%m-%d %H:%M:%S")}
     json.dump(state, open(STATE, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 

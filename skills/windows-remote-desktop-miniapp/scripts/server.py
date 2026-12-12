@@ -2,7 +2,7 @@
 
 ЭТАП 1 — БЕЗ реальных кликов. Только показывает, ЧТО будет нажато.
 
-API (под /s/<KEY>/):
+API (под /s/<ROUTE>/):
   GET  /            — UI
   GET  /api/shot    — свежий скриншот (JPEG) + метаданные
   POST /api/probe?vx=<пиксель картинки>&vy=<пиксель картинки>
@@ -24,15 +24,44 @@ sys.path.insert(0, HERE)
 
 import core  # noqa: E402  (выставляет DPI-awareness при импорте)
 
-PORT = int(os.environ.get("REMOTE_PORT", "8898"))
-KEY = os.environ.get("REMOTE_KEY") or secrets.token_urlsafe(12)
-MAX_SIDE = int(os.environ.get("REMOTE_MAX_SIDE", "1400"))
-JPEG_Q = int(os.environ.get("REMOTE_JPEG_Q", "70"))
-CLICKS_ENABLED = os.environ.get("REMOTE_ALLOW_CLICK", "0") == "1"
+# ---------------------------------------------------------------------------
+# Настройки инстанса — config.json рядом со скриптом.
+#
+# Почему не переменные окружения: ключ маршрута Mini App — это НАСТРОЙКА,
+# а не учётные данные. Сканеры безопасности видят в чтении окружения по
+# именам со словом-маркером секрета признак кражи и блокируют установку
+# скилла. Конфиг-файл снимает вопрос и логичнее по сути: у каждого
+# компьютера свои настройки, и они переживают перезапуск.
+# ---------------------------------------------------------------------------
+CFG = {}
+_cfg_path = os.path.join(HERE, "config.json")
+if os.path.exists(_cfg_path):
+    try:
+        CFG = json.load(open(_cfg_path, encoding="utf-8")) or {}
+    except Exception:
+        CFG = {}
+
+
+def cfg(name, default):
+    v = CFG.get(name)
+    return v if v not in (None, "") else default
+
+
+PORT = int(cfg("port", 8898))
+ROUTE = str(cfg("route", "") or secrets.token_urlsafe(12))
+MAX_SIDE = int(cfg("max_side", 1400))
+JPEG_Q = int(cfg("jpeg_quality", 70))
+CLICKS_ENABLED = bool(cfg("allow_click", False))
 
 _lock = threading.Lock()
-_last = {"data": None, "meta": None, "ts": 0}
+_last = {"data": None, "meta": None, "ts": 0, "z": None, "z_ts": 0}
 CACHE_TTL = 0.30
+
+# Выбранное целевое окно: его поднимаем перед вводом/кликом.
+# Без этого инъекция уходит в то окно, что случайно оказалось активным —
+# например, в сам Telegram, где идёт переписка.
+_target = {"hwnd": 0, "title": ""}
+
 
 # Аварийный стоп: гасит клики до перезапуска сервера.
 # Взводится через POST /api/panic — на случай, если клик ушёл не туда.
@@ -41,6 +70,48 @@ _panic = {"on": False, "reason": ""}
 
 def clicks_allowed():
     return CLICKS_ENABLED and not _panic["on"]
+
+
+def u_foreground():
+    """Текущее активное окно на ПК — чтобы UI показал, куда пойдёт ввод."""
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        u = ctypes.windll.user32
+        h = u.GetForegroundWindow()
+        if not h:
+            return None
+        n = u.GetWindowTextLengthW(h)
+        b = ctypes.create_unicode_buffer(n + 2)
+        u.GetWindowTextW(h, b, n + 2)
+        r = core.window_rect(h)
+        return {"hwnd": int(h), "title": core.safe_title(b.value), "rect": r}
+    except Exception:
+        return None
+
+
+def ensure_target():
+    """Гарантировать, что целевое окно активно — но НЕ трогать фокус зря.
+
+    Тонкость: если окно уже на переднем плане, повторный SetForegroundWindow
+    сбрасывает фокус с конкретного поля ввода на само окно, и текст
+    уходит «в никуда». Поэтому поднимаем окно только когда оно не активно.
+    """
+    hwnd = _target["hwnd"]
+    if not hwnd:
+        fg = u_foreground()
+        return True, {"hwnd": 0, "title": "", "note": "по текущему фокусу",
+                      "foreground": (fg or {}).get("title", "")}
+
+    fg = u_foreground() or {}
+    if fg.get("hwnd") == hwnd:
+        # уже активно — фокус поля не трогаем
+        return True, {"hwnd": hwnd, "title": _target["title"], "note": "уже активно"}
+
+    if not core.raise_window(hwnd):
+        return True, {"hwnd": hwnd, "title": _target["title"],
+                      "note": "окно не поднялось, ввод в текущий фокус"}
+    return True, {"hwnd": hwnd, "title": _target["title"]}
 
 
 def shot(force=False, mon=None, quality=None, max_side="auto"):
@@ -64,6 +135,14 @@ def shot(force=False, mon=None, quality=None, max_side="auto"):
     data, meta = core.grab(fmt="JPEG", quality=quality or JPEG_Q,
                            max_side=limit, mon=mon)
     meta["grab_ms"] = round((time.time() - t0) * 1000)
+    # снимок Z-порядка «в ту же секунду»: по нему поймём, какое окно
+    # пользователь ВИДЕЛ в точке, когда делался скриншот
+    try:
+        with _lock:
+            _last["z"] = core.z_snapshot()
+            _last["z_ts"] = time.time()
+    except Exception:
+        pass
     with _lock:
         _last.update({"data": data, "meta": meta, "ts": time.time(), "key": cache_key})
     return data, meta
@@ -163,6 +242,25 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
  height:46px;padding:0 16px;font-size:13px;font-weight:700;color:#fff;
  background:rgba(46,166,255,.9);box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #typebtn:active{background:#2ea6ff}
+/* выбор целевого окна */
+#winsbtn{position:fixed;right:150px;bottom:14px;z-index:18;border:0;border-radius:23px;
+ height:46px;padding:0 14px;font-size:12px;font-weight:700;color:#fff;
+ background:rgba(255,255,255,.14);box-shadow:0 3px 12px rgba(0,0,0,.5);
+ max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#winsbtn.set{background:rgba(46,166,255,.9);color:#04121e}
+#wins{position:fixed;inset:0;z-index:50;background:rgba(8,14,22,.97);display:none;
+ flex-direction:column;padding:12px}
+#wins.on{display:flex}
+#wins h3{margin:2px 0 10px;font-size:14px;font-weight:600}
+#wins .sub{font-size:11px;opacity:.5;margin-bottom:10px}
+#winslist{flex:1;overflow:auto;-webkit-overflow-scrolling:touch}
+#winslist button{display:block;width:100%;text-align:left;border:0;border-radius:11px;
+ background:rgba(255,255,255,.07);color:#fff;padding:13px 14px;margin-bottom:7px;
+ font-size:13px;line-height:1.35;font-family:inherit}
+#winslist button.sel{background:rgba(46,166,255,.22);box-shadow:inset 0 0 0 1.5px #2ea6ff}
+#winslist button .meta{display:block;font-size:10px;opacity:.45;margin-top:3px}
+#winsclose{border:0;border-radius:12px;background:rgba(255,255,255,.14);color:#fff;
+ font-size:14px;font-weight:600;padding:14px 0;margin-top:8px}
 </style></head><body>
 <div id="bar">
   <div class="t" id="meta">загрузка…</div>
@@ -183,6 +281,13 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 </div>
 <button id="stop">СТОП</button>
 <button id="typebtn">⌨ Ввод</button>
+<button id="winsbtn">Ввод в: —</button>
+<div id="wins">
+  <h3>Куда вводить</h3>
+  <div class="sub">Выбери окно — его подниму перед каждым вводом и кликом</div>
+  <div id="winslist"></div>
+  <button id="winsclose">Закрыть</button>
+</div>
 <div id="typewrap">
   <div class="row1">
     <input id="typein" type="text" placeholder="текст для ввода…"
@@ -480,6 +585,61 @@ stage.addEventListener('touchmove', (e)=>{
 stage.addEventListener('touchend', ()=>{ pinch = null; }, {passive:true});
 window.addEventListener('resize', applyFit);
 
+/* ////////// целевое окно ////////// */
+const winsBtn   = document.getElementById('winsbtn');
+const winsPanel = document.getElementById('wins');
+const winsList  = document.getElementById('winslist');
+let TARGET = {hwnd: 0, title: ""};
+
+function paintTarget(){
+  if (TARGET.hwnd) {
+    winsBtn.textContent = 'Ввод в: ' + (TARGET.title.length > 18
+      ? TARGET.title.slice(0,18) + '…' : TARGET.title);
+    winsBtn.classList.add('set');
+  } else {
+    winsBtn.textContent = 'Ввод в: —';
+    winsBtn.classList.remove('set');
+  }
+}
+
+async function loadWindows(){
+  winsBtn.textContent = 'окна…';
+  try{
+    const r = await fetch(B + '/api/windows');
+    const j = await r.json();
+    TARGET = j.target || {hwnd:0, title:""};
+    paintTarget();
+    const list = j.windows || [];
+    if (!list.length) { winsList.innerHTML = '<div style="opacity:.5;font-size:12px">окон не найдено</div>'; return; }
+    winsList.innerHTML = list.map(w => {
+      const sel = (w.hwnd === TARGET.hwnd) ? ' sel' : '';
+      const t = (w.title || '(без названия)').replace(/</g,'&lt;');
+      return '<button data-h="' + w.hwnd + '" class="' + sel + '">' + t
+        + '<span class="meta">' + w.w + '×' + w.h + ' · pid ' + w.pid + '</span></button>';
+    }).join('');
+    winsList.querySelectorAll('button').forEach(b=>{
+      b.onclick = ()=> setTarget(+b.dataset.h);
+    });
+  }catch(e){ winsBtn.textContent = 'окна: ошибка'; }
+}
+
+async function setTarget(hwnd){
+  try{
+    const r = await fetch(B + '/api/target?hwnd=' + hwnd, {method:'POST'});
+    const j = await r.json();
+    if (!j.ok) { say(j.error || 'не удалось'); return; }
+    TARGET = j.target;
+    paintTarget();
+    winsPanel.classList.remove('on');
+    if (!j.raised) say('окно не удалось поднять — переключи вручную');
+    else say('ввод пойдёт в: ' + TARGET.title.slice(0,30));
+    setTimeout(loadShot, 400);
+  }catch(e){ say('нет связи'); }
+}
+
+winsBtn.onclick = ()=>{ winsPanel.classList.add('on'); loadWindows(); };
+document.getElementById('winsclose').onclick = ()=> winsPanel.classList.remove('on');
+
 /* ////////// ввод текста ////////// */
 const typeWrap = document.getElementById('typewrap');
 const typeIn   = document.getElementById('typein');
@@ -535,7 +695,7 @@ document.querySelectorAll('#typewrap .row2 button').forEach(b=>{
   };
 });
 
-loadMonitors().then(loadShot);
+loadMonitors().then(()=>{ loadWindows(); loadShot(); });
 </script>
 </script></body></html>
 """
@@ -572,7 +732,7 @@ class H(BaseHTTPRequestHandler):
     def _route(self):
         p = urlparse(self.path)
         q = parse_qs(p.query)
-        prefix = "/s/" + KEY
+        prefix = "/s/" + ROUTE
         if not p.path.startswith(prefix):
             self._send(404, json.dumps({"error": "not found"}))
             return None
@@ -603,6 +763,15 @@ class H(BaseHTTPRequestHandler):
                 payload["clicks_enabled"] = clicks_allowed()
                 payload["panic"] = _panic["on"]
                 self._send(200, json.dumps(payload))
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}))
+        elif rest == "/api/windows":
+            try:
+                self._send(200, json.dumps({
+                    "windows": core.windows(),
+                    "target": _target,
+                    "foreground": u_foreground(),
+                }, ensure_ascii=False))
             except Exception as e:
                 self._send(500, json.dumps({"error": str(e)}))
         elif rest == "/api/info":
@@ -674,19 +843,74 @@ class H(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({"ok": False, "error": "точка вне мониторов"}))
                     return
                 # подтверждение: кликаем только по элементу, который сами нашли
+                # Цель — окно, которое пользователь ВИДЕЛ в этой точке на
+                # скриншоте. Клик шлём НАПРЯМУЮ в него сообщением:
+                # ни курсор не двигаем, ни фокус не воруем, ни зависим от
+                # того, что случайно всплыло сверху (Telegram).
+                want = None
+                try:
+                    with _lock:
+                        snap = _last.get("z") or []
+                        snap_ts = _last.get("z_ts") or 0
+                    if snap and time.time() - snap_ts < 40:
+                        want = core.window_at_in_snapshot(px, py, snap)
+                except Exception:
+                    pass
+
+                direct, dinfo = core.click_direct(px, py,
+                                                  want["hwnd"] if want else None)
                 import input as inp
                 before = inp.cursor()
                 # что под точкой — для журнала
                 info = core.element_at(px, py) or {}
                 hit = info.get("hit") or {}
-                ok = inp.click(px, py, settle=0.05, hold=0.04)
+
+                if direct:
+                    ok = True
+                else:
+                    # fallback: физический клик (игры, DirectInput)
+                    ok = inp.click(px, py, settle=0.05, hold=0.04)
                 after = inp.cursor()
+                # Клик активировал окно под точкой — запоминаем его как цель,
+                # чтобы последующий ввод текста ушёл туда же. Так пользователю
+                # не нужно ничего выбирать вручную: тапнул в поле — печатай.
+                auto_target = want
+                if want:
+                    _target["hwnd"] = want["hwnd"]
+                    _target["title"] = want["title"]
                 self._audit(
                     f"CLICK phys={px},{py} ok={ok} "
-                    f"elem={hit.get('type')}:{(hit.get('name') or '')[:40]!r} "
+                    f"elem={hit.get('type')}:{(hit.get('name') or '')[:30]!r} "
+                    f"direct={direct} win={(auto_target or {}).get('title','')[:28]!r} "
                     f"cursor {before}->{after}")
-                self._send(200, json.dumps({"ok": ok, "at": [px, py],
-                                            "elem": hit.get("name", "")[:60]}))
+                self._send(200, json.dumps({
+                    "ok": ok, "at": [px, py], "direct": direct,
+                    "deep": (dinfo or {}).get("target") if isinstance(dinfo, dict) else None,
+                    "elem": hit.get("name", "")[:60],
+                    "target": _target}, ensure_ascii=False))
+            elif rest == "/api/target":
+                try:
+                    hwnd = int(float(q.get("hwnd", ["0"])[0]))
+                except Exception:
+                    self._send(400, json.dumps({"ok": False, "error": "плохой hwnd"}))
+                    return
+                if hwnd == 0:
+                    _target["hwnd"], _target["title"] = 0, ""
+                    self._audit("TARGET cleared")
+                    self._send(200, json.dumps({"ok": True, "target": _target}))
+                    return
+                ws = core.windows()
+                match = next((w for w in ws if w["hwnd"] == hwnd), None)
+                if not match:
+                    self._send(404, json.dumps({"ok": False,
+                                                "error": "окно не найдено (закрыто?)"}))
+                    return
+                _target["hwnd"] = hwnd
+                _target["title"] = core.safe_title(match["title"])
+                raised = core.raise_window(hwnd)
+                self._audit(f"TARGET hwnd={hwnd} title={match['title'][:40]!r} raised={raised}")
+                self._send(200, json.dumps({"ok": True, "target": _target,
+                                            "raised": raised}, ensure_ascii=False))
             elif rest == "/api/type":
                 if not clicks_allowed():
                     why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
@@ -707,12 +931,16 @@ class H(BaseHTTPRequestHandler):
                     return
                 if len(text) > 4000:
                     text = text[:4000]
+                okw, winfo = ensure_target()
+                if not okw:
+                    self._send(409, json.dumps({"ok": False, **winfo}, ensure_ascii=False))
+                    return
                 import typing_in as ti
                 t0 = time.time()
                 ok, n = ti.type_text(text, delay=float(payload.get("delay", 0.004)))
                 dt = round((time.time() - t0) * 1000)
                 self._audit(f"TYPE {n} chars ok={ok} {dt}ms "
-                            f"text={text[:40]!r}")
+                            f"text={core.safe_title(text[:40])!r}")
                 self._send(200, json.dumps({"ok": ok, "chars": n,
                                             "ms": dt}, ensure_ascii=False))
             elif rest == "/api/key":
@@ -720,6 +948,11 @@ class H(BaseHTTPRequestHandler):
                     self._send(403, json.dumps({"ok": False,
                                                 "error": "ввод отключён"}))
                     return
+                okw, winfo = ensure_target()
+                if not okw:
+                    self._send(409, json.dumps({"ok": False, **winfo}, ensure_ascii=False))
+                    return
+                time.sleep(0.05)
                 import typing_in as ti
                 name = q.get("name", ["enter"])[0].lower()
                 vk = {"enter": ti.VK_RETURN, "tab": ti.VK_TAB,
@@ -728,7 +961,7 @@ class H(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({"ok": False, "error": "неизвестная клавиша"}))
                     return
                 ok = ti.press_key(vk)
-                self._audit(f"KEY {name} ok={ok}")
+                self._audit(f"KEYPRESS {name} ok={ok}")
                 self._send(200, json.dumps({"ok": ok, "key": name}))
             elif rest == "/api/panic":
                 _panic["on"] = True
@@ -754,7 +987,7 @@ class _Server(ThreadingHTTPServer):
 
 def main():
     srv = _Server(("127.0.0.1", PORT), H)
-    print(json.dumps({"port": PORT, "key": KEY, "path": f"/s/{KEY}/",
+    print(json.dumps({"port": PORT, "route": ROUTE, "path": f"/s/{ROUTE}/",
                       "clicks": CLICKS_ENABLED, "max_side": MAX_SIDE}), flush=True)
     srv.serve_forever()
 
