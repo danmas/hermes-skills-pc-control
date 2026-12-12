@@ -60,7 +60,8 @@ CACHE_TTL = 0.30
 # Выбранное целевое окно: его поднимаем перед вводом/кликом.
 # Без этого инъекция уходит в то окно, что случайно оказалось активным —
 # например, в сам Telegram, где идёт переписка.
-_target = {"hwnd": 0, "title": ""}
+# Точка последнего тапа: по ней ставим фокус перед вводом текста.
+_target = {"hwnd": 0, "title": "", "point": None}
 
 
 # Аварийный стоп: гасит клики до перезапуска сервера.
@@ -91,11 +92,16 @@ def u_foreground():
 
 
 def ensure_target():
-    """Гарантировать, что целевое окно активно — но НЕ трогать фокус зря.
+    """Сделать так, чтобы ввод текста попал в нужное окно и поле.
 
-    Тонкость: если окно уже на переднем плане, повторный SetForegroundWindow
-    сбрасывает фокус с конкретного поля ввода на само окно, и текст
-    уходит «в никуда». Поэтому поднимаем окно только когда оно не активно.
+    Прямой клик (PostMessage) НЕ активирует окно — он не трогает фокус
+    принципиально. Значит перед вводом нужно:
+      1) поднять целевое окно (оно было видно на скриншоте);
+      2) поставить фокус в то поле, куда пользователь тапнул.
+
+    Шаг 1 нужен только если окно не активно. Шаг 2 делается физическим
+    кликом по последней тапнутой точке — так фокус попадает именно в поле,
+    а не просто в окно.
     """
     hwnd = _target["hwnd"]
     if not hwnd:
@@ -104,14 +110,27 @@ def ensure_target():
                       "foreground": (fg or {}).get("title", "")}
 
     fg = u_foreground() or {}
-    if fg.get("hwnd") == hwnd:
-        # уже активно — фокус поля не трогаем
-        return True, {"hwnd": hwnd, "title": _target["title"], "note": "уже активно"}
+    activated = False
+    if fg.get("hwnd") != hwnd:
+        activated = core.raise_window(hwnd)
+        time.sleep(0.08)
 
-    if not core.raise_window(hwnd):
-        return True, {"hwnd": hwnd, "title": _target["title"],
-                      "note": "окно не поднялось, ввод в текущий фокус"}
-    return True, {"hwnd": hwnd, "title": _target["title"]}
+    # Поставить фокус в конкретное ПОЛЕ, а не просто в окно.
+    # Прямой клик через PostMessage фокус не даёт, поэтому здесь нужен
+    # физический клик по последней тапнутой точке. Делаем его всегда,
+    # когда точка известна: если окно уже активно, PostMessage-клик
+    # поле не сфокусировал, и без этого шага текст уйдёт в пустоту.
+    pt = _target.get("point")
+    if pt:
+        try:
+            import input as inp
+            inp.click(pt[0], pt[1], settle=0.04, hold=0.03)
+            time.sleep(0.08)
+        except Exception:
+            pass
+
+    return True, {"hwnd": hwnd, "title": _target["title"],
+                  "activated": activated, "focused": bool(pt)}
 
 
 def shot(force=False, mon=None, quality=None, max_side="auto"):
@@ -177,6 +196,7 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
  border-top:1px solid rgba(255,255,255,.1);padding:12px 14px 18px;z-index:30;
  transform:translateY(101%);transition:transform .2s ease;max-height:42%;overflow:auto}
 #panel.on{transform:translateY(0)}
+/* панель подтверждения клика отключена: клик уходит сразу */
 #pname{font-size:15px;font-weight:600;margin-bottom:3px}
 #ptype{font-size:11px;opacity:.5;margin-bottom:10px}
 #pact{display:flex;gap:9px}
@@ -449,7 +469,6 @@ function selectMon(m){
 function clearMark(){
   marker.style.display='none'; dot.style.display='none';
   panel.classList.remove('on'); target=null;
-  hint.style.display='block';
 }
 
 /* перевод физического прямоугольника в координаты картинки */
@@ -473,41 +492,29 @@ shotEl.addEventListener('click', async (ev)=>{
   const ix = Math.round((ev.clientX - r.left) / r.width  * META.img.w);
   const iy = Math.round((ev.clientY - r.top)  / r.height * META.img.h);
 
-  // отметка тапа
+  // визуальная отметка тапа — сразу, не дожидаясь ответа
   dot.style.left = (ev.clientX - r.left) + 'px';
   dot.style.top  = (ev.clientY - r.top)  + 'px';
   dot.style.display='block';
 
-  const monq = (curMon === 'all') ? 'all' : curMon;
+  // пиксель картинки -> физический пиксель экрана
+  const px = Math.round(META.phys.x + ix / META.k);
+  const py = Math.round(META.phys.y + iy / META.k);
+
+  // КЛИК СРАЗУ, без подтверждения
   try{
-    const q = await fetch(B + '/api/probe?vx=' + ix + '&vy=' + iy + '&mon=' + monq, {method:'POST'});
-    const j = await q.json();
+    const res = await fetch(B + '/api/click?x=' + px + '&y=' + py, {method:'POST'});
+    const j = await res.json();
     target = j;
-    if (j.ok && j.hit && j.hit.rect){
-      drawMarker(j.hit.rect);
-      pname.textContent = j.hit.name || ('под точкой: ' + j.hit.type);
-      ptype.textContent = j.phys[0] + ',' + j.phys[1]
-        + ' · ' + j.hit.type
-        + (j.window ? ' · ' + j.window : '');
-      hint.style.display='none';
-      panel.classList.add('on');
-      confirmBtn.textContent = clicksOn
-        ? 'Клик в ' + j.phys[0] + ',' + j.phys[1]
-        : 'Клик (выкл)';
-      syncStop();
+    if (j.ok) {
+      if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.impactOccurred('light'); }catch(e){} }
+      const nm = (j.elem || '').trim();
+      say('клик ' + px + ',' + py + (nm ? ' · ' + nm : ''));
+      if (clicksOn) setTimeout(()=>loadShot(), 220);
     } else {
-      marker.style.display='none';
-      const onMon = !!j.monitor;   // только вне мониторов клик невозможен
-      pname.textContent = onMon ? 'клик по координате' : (j.error || 'вне мониторов');
-      ptype.textContent = j.phys[0] + ',' + j.phys[1];
-      hint.style.display='none';
-      panel.classList.add('on');
-      confirmBtn.textContent = clicksOn && onMon
-        ? 'Клик в ' + j.phys[0] + ',' + j.phys[1]
-        : (onMon ? 'Клик (выкл)' : 'вне экрана');
-      confirmBtn.classList.toggle('off', !clicksOn || !onMon);
+      say(j.error || 'клик отклонён');
     }
-  }catch(e){ say('ошибка запроса'); }
+  }catch(e){ say('нет связи с ПК'); }
 });
 
 document.getElementById('cancel').onclick = clearMark;
@@ -520,10 +527,7 @@ function paintStop(){
   stopBtn.textContent = blocked ? 'ЗАБЛОКИРОВАНО' : 'СТОП';
   stopBtn.classList.toggle('armed', blocked);
 }
-function syncStop(){
-  const on = blocked || !clicksOn;          // серые = сработает клик
-  confirmBtn.classList.toggle('off', on);
-}
+function syncStop(){ /* индикация не нужна: клик всегда активен */ }
 let stopTapAt = 0;
 stopBtn.onclick = async ()=>{
   // повторный тап по «ЗАБЛОКИРОВАНО» (в течение 2с x2) снимает блокировку
@@ -878,6 +882,8 @@ class H(BaseHTTPRequestHandler):
                 if want:
                     _target["hwnd"] = want["hwnd"]
                     _target["title"] = want["title"]
+                # запоминаем точку: перед вводом текста поставим сюда фокус
+                _target["point"] = [int(px), int(py)]
                 self._audit(
                     f"CLICK phys={px},{py} ok={ok} "
                     f"elem={hit.get('type')}:{(hit.get('name') or '')[:30]!r} "
@@ -895,7 +901,7 @@ class H(BaseHTTPRequestHandler):
                     self._send(400, json.dumps({"ok": False, "error": "плохой hwnd"}))
                     return
                 if hwnd == 0:
-                    _target["hwnd"], _target["title"] = 0, ""
+                    _target["hwnd"], _target["title"], _target["point"] = 0, "", None
                     self._audit("TARGET cleared")
                     self._send(200, json.dumps({"ok": True, "target": _target}))
                     return
