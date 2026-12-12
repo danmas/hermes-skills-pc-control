@@ -20,15 +20,15 @@ hermes skills tap add danmas/hermes-skills-pc-control
 hermes skills browse
 
 # поставить нужное
-hermes skills install windows-remote-desktop-miniapp --category devops
-hermes skills install telegram-volume-miniapp --category devops
-hermes skills install windows-volume-control --category devops
+hermes skills install danmas/hermes-skills-pc-control/skills/windows-remote-desktop-miniapp --category devops
+hermes skills install danmas/hermes-skills-pc-control/skills/telegram-volume-miniapp --category devops
+hermes skills install danmas/hermes-skills-pc-control/skills/windows-volume-control --category devops
 ```
 
 Или напрямую по URL, без tap:
 
 ```bash
-hermes skills install https://raw.githubusercontent.com/danmas/hermes-skills-pc-control/main/windows-remote-desktop-miniapp/SKILL.md
+hermes skills install https://raw.githubusercontent.com/danmas/hermes-skills-pc-control/main/skills/windows-remote-desktop-miniapp/SKILL.md
 ```
 
 ## Требования
