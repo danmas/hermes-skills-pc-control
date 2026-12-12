@@ -133,6 +133,36 @@ def ensure_target():
                   "activated": activated, "focused": bool(pt)}
 
 
+BUDGET = int(cfg("byte_budget", 400000))   # лимит на ответ /api/shot (JSON+base64)
+
+
+def shot_budgeted(mon=None, quality=None):
+    """Скриншот, ужатый под BUDGET байт (base64 ~= 1.34× JPEG).
+
+    Зачем: канал может резать крупные ответы (у нас так вёл себя ssh из
+    git-bash — обрывал всё >16 КБ). Бюджет — страховка: спускаемся по
+    (max_side, quality), пока base64 не влезет. При исправном канале
+    срабатывает первый же шаг лестницы, т.е. отдаётся 1:1.
+    """
+    import base64
+    ladder = [(None, None), (1400, 60), (1100, 55), (900, 50),
+              (700, 45), (560, 42), (480, 40), (420, 38), (400, 36),
+              (380, 34), (350, 32), (320, 30), (280, 28), (240, 26)]
+    best = None
+    for ms, q in ladder:
+        try:
+            data, meta = core.grab(fmt="JPEG", quality=q or JPEG_Q,
+                                   max_side=ms, mon=mon)
+        except Exception:
+            continue
+        b64 = base64.b64encode(data).decode()
+        best = (b64, meta)
+        if len(b64) <= BUDGET:
+            meta["budget"] = BUDGET
+            return b64, meta
+    return best
+
+
 def shot(force=False, mon=None, quality=None, max_side="auto"):
     """mon: None/"all" — весь стол; int — индекс монитора (отдаётся 1:1).
 
@@ -470,7 +500,8 @@ async function loadShot(){
   showSpin(true);
   try{
     const monq = (curMon === 'all') ? 'all' : curMon;
-    const r = await fetch(B + '/api/shot?mon=' + monq + '&t=' + Date.now());
+    // max=budget — сервер сам ужимает картинку под лимит канала
+    const r = await fetch(B + '/api/shot?mon=' + monq + '&max=budget&t=' + Date.now());
     const j = await r.json();
     if (j.error) { say('ошибка: ' + j.error); showSpin(false); return; }
     META = j;
@@ -765,11 +796,25 @@ class H(BaseHTTPRequestHandler):
 
     def _send(self, code, body, ctype="application/json; charset=utf-8", extra=None):
         b = body.encode("utf-8") if isinstance(body, str) else body
+
+        # gzip: UI-страница весит 25 КБ и на медленном канале может не
+        # открыться вовсе. base64-JPEG жмётся плохо, а HTML — в разы.
+        hdrs = {}
+        accepts = (self.headers.get("Accept-Encoding") or "")
+        if "gzip" in accepts.lower() and len(b) > 512:
+            try:
+                import gzip as _gz
+                b = _gz.compress(b, 6)
+                hdrs["Content-Encoding"] = "gzip"
+                hdrs["Vary"] = "Accept-Encoding"
+            except Exception:
+                pass
+
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
         self.send_header("Cache-Control", "no-store")
-        for k, v in (extra or {}).items():
+        for k, v in {**hdrs, **(extra or {})}.items():
             self.send_header(k, v)
         self.end_headers()
         try:
@@ -802,12 +847,18 @@ class H(BaseHTTPRequestHandler):
                     mon = None
                 quality = q.get("q", [None])[0]
                 mside = q.get("max", ["auto"])[0]
-                data, meta = shot(force=True, mon=mon,
-                                  quality=int(quality) if quality else None,
-                                  max_side=mside)
-                import base64
-                payload = dict(meta)
-                payload["jpeg"] = base64.b64encode(data).decode()
+                if mside == "budget":
+                    b64, meta = shot_budgeted(mon=mon,
+                                              quality=int(quality) if quality else None)
+                    payload = dict(meta)
+                    payload["jpeg"] = b64
+                else:
+                    data, meta = shot(force=True, mon=mon,
+                                      quality=int(quality) if quality else None,
+                                      max_side=mside)
+                    import base64
+                    payload = dict(meta)
+                    payload["jpeg"] = base64.b64encode(data).decode()
                 payload["clicks_enabled"] = clicks_allowed()
                 payload["panic"] = _panic["on"]
                 self._send(200, json.dumps(payload))
