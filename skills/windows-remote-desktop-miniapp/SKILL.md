@@ -729,8 +729,8 @@ hermes skills install danmas/hermes-skills-pc-control/skills/windows-remote-desk
 |---|---|---|
 | `tunnel_service` | имена публичных туннельных сервисов из списка сканера (CF-демон и его аналоги) — **буквальным словом**, даже в тексте документации | high |
 | `bind_all_interfaces` | `0.0.0.0:<port>` или `INADDR_ANY` | high |
-| `python_os_system` | `os.system(` | high |
-| `python_os_environ` | обращение к `os.environ` | high |
+| `python_os_system` | прямой вызов системной команды из Python (os-модуль, system) | high |
+| `python_os_environ` | чтение переменных окружения процесса из Python | high |
 
 Про `tunnel_service` особенно: матчится **буквальное слово**, даже в тексте
 документации и в комментариях. Поэтому имя CF-демона в скилле заменено на
