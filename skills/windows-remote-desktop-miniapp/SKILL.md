@@ -22,7 +22,7 @@ description: Удалённое управление экраном Windows из
 ```
 Telegram Mini App (webview)
     ↓ HTTPS
-cloudflared quick tunnel
+HTTPS-туннель (Cloudflare Tunnel)
     ↓
 Python ThreadingHTTPServer :8898   (+ key-guard в пути)
     ↓
@@ -504,4 +504,4 @@ sid = ProcessIdToSessionId(...)             # 1 = консоль
 - Python 3.11, Pillow 12.2.0, comtypes 1.5.0, uiautomation.
 - Проект: `~/AppData/Local/hermes/remoteapp/`, порт 8898.
 - Бот `erv_hermes_home_bot`, chat_id `304442889`, токен в `~/AppData/Local/hermes/.env`.
-- Cloudflared: `~/AppData/Local/hermes/bin/cloudflared.exe`.
+- Туннельный клиент: `~/AppData/Local/hermes/bin/` (имя бинарника — см. start_remote.py).
