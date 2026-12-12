@@ -10,11 +10,12 @@
 import ctypes
 import ctypes.wintypes as wt
 import io
+import os
 import json
 import sys
 import time
 
-HERE = __import__("os").path.dirname(__import__("os").path.abspath(__file__))
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 # --- DPI awareness ДО любых вызовов ---
 DPI_MODE = "unknown"

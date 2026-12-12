@@ -5,6 +5,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -18,7 +19,9 @@ except Exception:
 
 import tkinter as tk
 
-B = "http://127.0.0.1:8898/s/rmk42"
+B = "http://127.0.0.1:%s/s/%s" % (
+    os.environ.get("REMOTE_PORT", "8898"),
+    os.environ.get("REMOTE_KEY", "CHANGE_ME"))
 state = {"hits": 0, "geom": None, "btn": None}
 ready = threading.Event()
 

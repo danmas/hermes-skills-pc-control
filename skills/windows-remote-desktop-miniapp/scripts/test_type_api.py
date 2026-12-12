@@ -2,6 +2,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
+import os
 import sys
 import threading
 import time
@@ -16,7 +17,9 @@ u = ctypes.windll.user32
 gdi = ctypes.windll.gdi32
 k32 = ctypes.windll.kernel32
 
-B = "http://127.0.0.1:8898/s/rmk42"
+B = "http://127.0.0.1:%s/s/%s" % (
+    os.environ.get("REMOTE_PORT", "8898"),
+    os.environ.get("REMOTE_KEY", "CHANGE_ME"))
 
 TEXTS = [
     ("латиница",     "Hello World 123"),
