@@ -219,8 +219,12 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 #mons button.act{background:#2ea6ff;color:#04121e}
 #mons button small{display:block;font-weight:400;opacity:.65;font-size:9px}
 /* зум: скролл-контейнер, картинка может быть больше вьюпорта */
-#stage{position:absolute;top:44px;left:0;right:0;bottom:0;overflow:auto;display:block;padding:0;
- -webkit-overflow-scrolling:touch;touch-action:pan-x pan-y}
+/* Сцена занимает ТОЛЬКО свободную зону: под верхними панелями
+   и над нижними кнопками. Иначе часть удалённого экрана скрыта. */
+#stage{position:absolute;left:0;right:0;overflow:auto;display:block;padding:0;
+ top:var(--stage-top,48px);bottom:var(--stage-bottom,74px);
+ -webkit-overflow-scrolling:touch;touch-action:pan-x pan-y;
+ transition:top .18s ease,bottom .18s ease}
 #zoomer{position:relative;transform-origin:0 0;line-height:0;display:inline-block}
 #shot{display:block;max-width:none;max-height:none}
 #marker{position:absolute;border:2px solid #2ea6ff;border-radius:4px;pointer-events:none;
@@ -228,7 +232,7 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 #dot{position:absolute;width:26px;height:26px;border:2px solid #fff;border-radius:50%;
  transform:translate(-50%,-50%);pointer-events:none;display:none;
  box-shadow:0 0 0 2px rgba(46,166,255,.8),0 0 14px rgba(46,166,255,.8)}
-#zoombar{position:fixed;right:10px;bottom:14px;display:flex;flex-direction:column;gap:8px;z-index:18}
+#zoombar{position:fixed;right:10px;bottom:12px;display:flex;flex-direction:column;gap:8px;z-index:18}
 #zoombar button{width:46px;height:46px;border:0;border-radius:50%;background:rgba(20,32,48,.95);
  color:#fff;font-size:20px;font-weight:600;box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #zoombar button:active{background:#2ea6ff}
@@ -387,9 +391,39 @@ function toggleMons(force){
   monsOpen = force === undefined ? !monsOpen : force;
   monsEl.classList.toggle('on', monsOpen);
   bar.classList.toggle('open', monsOpen);
+  // height анимируется 180мс: пересчитываем и сразу, и после анимации
+  layoutStage(); applyFit();
+  setTimeout(()=>{ layoutStage(); applyFit(); }, 200);
+  setTimeout(()=>{ layoutStage(); applyFit(); }, 380);
 }
 
 /* ---------- зум ---------- */
+/* Пересчитать свободную зону под скриншот.
+   Верх: панель заголовка + (раскрытый) выбор мониторов.
+   Низ: панель ввода текста, если открыта, иначе полоса кнопок. */
+function layoutStage(){
+  const barH = bar.getBoundingClientRect().height || 44;
+  const monsH = monsOpen ? (monsEl.getBoundingClientRect().height || 58) : 0;
+  const top = Math.round(barH + monsH);
+
+  let bottom = 70;                       // полоса кнопок: 46px + отступы
+  if (typeWrap.classList.contains('on')) {
+    const th = typeWrap.getBoundingClientRect().height || 0;
+    if (th > 10) bottom = Math.round(th);
+  } else {
+    // полоса кнопок: измеряем по фактической высоте любой из них
+    const b = document.getElementById('stop');
+    if (b) {
+      const r = b.getBoundingClientRect();
+      if (r.height > 0) bottom = Math.round(window.innerHeight - r.top + 10);
+    }
+  }
+
+  stage.style.setProperty('--stage-top', top + 'px');
+  stage.style.setProperty('--stage-bottom', bottom + 'px');
+  void stage.offsetHeight;   // форсируем reflow: applyFit должен видеть новый размер
+}
+
 function applyFit(){
   if (!META) return;
   const aw = stage.clientWidth  - 4;
@@ -451,8 +485,8 @@ async function loadShot(){
   }catch(e){ say('нет связи с ПК'); }
   showSpin(false);
   // ждём загрузки картинки, потом считаем масштаб
-  if (shotEl.complete) applyFit();
-  else shotEl.onload = applyFit;
+  if (shotEl.complete) { layoutStage(); applyFit(); }
+  else shotEl.onload = ()=>{ layoutStage(); applyFit(); };
 }
 
 function selectMon(m){
@@ -587,7 +621,7 @@ stage.addEventListener('touchmove', (e)=>{
   }
 }, {passive:false});
 stage.addEventListener('touchend', ()=>{ pinch = null; }, {passive:true});
-window.addEventListener('resize', applyFit);
+window.addEventListener('resize', ()=>{ layoutStage(); applyFit(); });
 
 /* ////////// целевое окно ////////// */
 const winsBtn   = document.getElementById('winsbtn');
@@ -652,7 +686,11 @@ const sendBtn  = document.getElementById('sendbtn');
 function toggleType(force){
   const on = force === undefined ? !typeWrap.classList.contains('on') : force;
   typeWrap.classList.toggle('on', on);
-  if (on) setTimeout(()=>typeIn.focus(), 220);
+  // панель анимируется 200мс: пересчитываем и в конце анимации, и с запасом
+  layoutStage(); applyFit();
+  setTimeout(()=>{ layoutStage(); applyFit(); }, 220);
+  setTimeout(()=>{ layoutStage(); applyFit(); }, 400);
+  if (on) setTimeout(()=>typeIn.focus(), 260);
 }
 
 async function sendText(){
@@ -699,7 +737,13 @@ document.querySelectorAll('#typewrap .row2 button').forEach(b=>{
   };
 });
 
-loadMonitors().then(()=>{ loadWindows(); loadShot(); });
+loadMonitors().then(()=>{
+  layoutStage();
+  loadWindows();
+  loadShot();
+  // финальный пересчёт после отрисовки шрифтов/кнопок
+  setTimeout(()=>{ layoutStage(); applyFit(); }, 400);
+});
 </script>
 </script></body></html>
 """
