@@ -205,9 +205,15 @@ HTML = r"""<!DOCTYPE html>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
- background:#0e1621;color:#fff;overflow:hidden;user-select:none}
-#bar{position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;gap:8px;
+html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+ background:#0e1621;color:#fff;overflow:hidden;user-select:none;
+ /* Высота = реальная видимая зона Mini App.
+    100dvh — для полноэкранного режима; --vph подставляет JS из
+    Telegram viewportStableHeight (учитывает шапку/полосы ОС). */
+ height:var(--vph,100dvh);min-height:var(--vph,100dvh)}
+/* безопасные зоны выреза/жестов — из Telegram safeAreaInset.
+   position:fixed игнорирует padding родителя, поэтому смещаем сами панели. */
+#bar{position:fixed;top:var(--sai-top,0px);left:0;right:0;height:44px;display:flex;align-items:center;gap:8px;
  padding:0 10px;background:rgba(14,22,33,.96);z-index:20;border-bottom:1px solid rgba(255,255,255,.08)}
 #bar .t{font-size:12px;opacity:.55;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #bar button{border:0;border-radius:9px;background:rgba(255,255,255,.1);color:#fff;
@@ -240,7 +246,7 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
  background:rgba(14,22,33,.75);z-index:40;font-size:13px;opacity:0;pointer-events:none;transition:opacity .15s}
 #spin.on{opacity:1}
 /* панель выбора монитора */
-#mons{position:fixed;top:44px;left:0;right:0;height:0;overflow:hidden;background:rgba(14,22,33,.98);
+#mons{position:fixed;top:calc(44px + var(--sai-top,0px));left:0;right:0;height:0;overflow:hidden;background:rgba(14,22,33,.98);
  display:flex;gap:8px;padding:0 10px;z-index:19;border-bottom:1px solid rgba(255,255,255,.08);
  transition:height .18s ease,padding .18s ease}
 #mons.on{height:58px;padding:9px 10px}
@@ -262,12 +268,12 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 #dot{position:absolute;width:26px;height:26px;border:2px solid #fff;border-radius:50%;
  transform:translate(-50%,-50%);pointer-events:none;display:none;
  box-shadow:0 0 0 2px rgba(46,166,255,.8),0 0 14px rgba(46,166,255,.8)}
-#zoombar{position:fixed;right:10px;bottom:12px;display:flex;flex-direction:column;gap:8px;z-index:18}
+#zoombar{position:fixed;right:10px;bottom:calc(12px + var(--sai-bottom,0px));display:flex;flex-direction:column;gap:8px;z-index:18}
 #zoombar button{width:46px;height:46px;border:0;border-radius:50%;background:rgba(20,32,48,.95);
  color:#fff;font-size:20px;font-weight:600;box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #zoombar button:active{background:#2ea6ff}
 #zoombar button.on{background:#2ea6ff}
-#stop{position:fixed;left:10px;bottom:14px;z-index:18;border:0;border-radius:23px;
+#stop{position:fixed;left:10px;bottom:calc(14px + var(--sai-bottom,0px));z-index:18;border:0;border-radius:23px;
  height:46px;padding:0 18px;font-size:13px;font-weight:700;color:#fff;
  background:rgba(224,85,77,.92);box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #stop:active{background:#c93f37}
@@ -292,12 +298,12 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 #typeclose{background:rgba(255,255,255,.09);border:0;border-radius:11px;color:#fff;
  font-size:16px;padding:13px 15px}
 /* кнопка открытия ввода */
-#typebtn{position:fixed;right:64px;bottom:14px;z-index:18;border:0;border-radius:23px;
+#typebtn{position:fixed;right:64px;bottom:calc(14px + var(--sai-bottom,0px));z-index:18;border:0;border-radius:23px;
  height:46px;padding:0 16px;font-size:13px;font-weight:700;color:#fff;
  background:rgba(46,166,255,.9);box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #typebtn:active{background:#2ea6ff}
 /* выбор целевого окна */
-#winsbtn{position:fixed;right:150px;bottom:14px;z-index:18;border:0;border-radius:23px;
+#winsbtn{position:fixed;right:150px;bottom:calc(14px + var(--sai-bottom,0px));z-index:18;border:0;border-radius:23px;
  height:46px;padding:0 14px;font-size:12px;font-weight:700;color:#fff;
  background:rgba(255,255,255,.14);box-shadow:0 3px 12px rgba(0,0,0,.5);
  max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -368,7 +374,60 @@ html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,'Seg
 </div>
 <script>
 const tg = window.Telegram?.WebApp;
-if (tg) { tg.ready(); tg.expand(); try{tg.setHeaderColor('#0e1621');tg.setBackgroundColor('#0e1621');}catch(e){} }
+
+/* Видимая область Mini App.
+   Telegram отдаёт viewportStableHeight — это уже за вычетом шапки и полос ОС.
+   Раньше окно жило внутри шапки: на планшете/телефоне это заметная часть
+   экрана. requestFullscreen (Bot API 8.0) убирает шапку совсем. */
+function syncViewport(){
+  if (!tg) return;
+  // safeAreaInset — вырез камеры/жесты, чтобы кнопки не уезжали под них
+  try {
+    const sa = tg.safeAreaInset || {};
+    const root = document.documentElement;
+    root.style.setProperty('--sai-top',    (sa.top    || 0) + 'px');
+    root.style.setProperty('--sai-right',  (sa.right  || 0) + 'px');
+    root.style.setProperty('--sai-bottom', (sa.bottom || 0) + 'px');
+    root.style.setProperty('--sai-left',   (sa.left   || 0) + 'px');
+  } catch(e){}
+  try {
+    const h = tg.viewportStableHeight || tg.viewportHeight;
+    if (h > 0) document.documentElement.style.setProperty('--vph', h + 'px');
+  } catch(e){}
+  // layoutStage/applyFit вызываются из события и из конца скрипта:
+  // здесь их дёргать нельзя — syncViewport работает и до их объявления.
+}
+
+if (tg) {
+  tg.ready();
+  tg.expand();
+  // Полный экран: убирает шапку Telegram, окно занимает всю доступную область.
+  // Доступно с Bot API 8.0; на старых клиентах не сработает — тогда
+  // пробуем нативный Fullscreen API по первому касанию.
+  try { if (tg.requestFullscreen) tg.requestFullscreen(); } catch(e){}
+  if (!tg.isFullscreen) {
+    const goNative = () => {
+      try {
+        const el = document.documentElement;
+        if (!document.fullscreenElement && el.requestFullscreen) {
+          el.requestFullscreen({navigationUI:'hide'}).catch(()=>{});
+        }
+      } catch(e){}
+      window.removeEventListener('touchend', goNative);
+      window.removeEventListener('click', goNative);
+    };
+    window.addEventListener('touchend', goNative, {once:true});
+    window.addEventListener('click', goNative, {once:true});
+  }
+  try { tg.setHeaderColor('#0e1621'); tg.setBackgroundColor('#0e1621'); } catch(e){}
+  try { tg.disableVerticalSwipes && tg.disableVerticalSwipes(); } catch(e){}
+  try {
+    tg.onEvent('viewportChanged', () => { syncViewport(); layoutStage(); applyFit(); });
+    tg.onEvent('safeAreaChanged', () => { syncViewport(); layoutStage(); applyFit(); });
+    tg.onEvent('fullscreenChanged', () => { syncViewport(); layoutStage(); applyFit(); });
+  } catch(e){}
+  // Первый syncViewport() — ниже, когда объявлены DOM-ссылки (иначе TDZ).
+}
 const B = location.pathname.replace(/\/$/,'');
 
 const shotEl = document.getElementById('shot');
@@ -432,20 +491,26 @@ function toggleMons(force){
    Верх: панель заголовка + (раскрытый) выбор мониторов.
    Низ: панель ввода текста, если открыта, иначе полоса кнопок. */
 function layoutStage(){
+  const saTop = parseFloat(getComputedStyle(document.documentElement)
+                  .getPropertyValue('--sai-top')) || 0;
   const barH = bar.getBoundingClientRect().height || 44;
   const monsH = monsOpen ? (monsEl.getBoundingClientRect().height || 58) : 0;
-  const top = Math.round(barH + monsH);
+  const top = Math.round(saTop + barH + monsH);
 
   let bottom = 70;                       // полоса кнопок: 46px + отступы
   if (typeWrap.classList.contains('on')) {
     const th = typeWrap.getBoundingClientRect().height || 0;
     if (th > 10) bottom = Math.round(th);
   } else {
-    // полоса кнопок: измеряем по фактической высоте любой из них
+    // полоса кнопок: измеряем по фактической высоте любой из них.
+    // Считаем от низа вьюпорта, поэтому safe-area уже учтён в самой кнопке.
     const b = document.getElementById('stop');
     if (b) {
       const r = b.getBoundingClientRect();
-      if (r.height > 0) bottom = Math.round(window.innerHeight - r.top + 10);
+      if (r.height > 0) {
+        const vh = window.innerHeight;
+        bottom = Math.round(vh - r.top + 10);
+      }
     }
   }
 
@@ -775,6 +840,10 @@ loadMonitors().then(()=>{
   // финальный пересчёт после отрисовки шрифтов/кнопок
   setTimeout(()=>{ layoutStage(); applyFit(); }, 400);
 });
+
+// Все DOM-ссылки и переменные объявлены — синхронизируем вьюпорт.
+// Раньше вызывать нельзя: typeWrap/metaEl попадут в TDZ и скрипт умрёт.
+if (tg) syncViewport();
 </script>
 </script></body></html>
 """
