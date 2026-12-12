@@ -861,19 +861,36 @@ class H(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-                direct, dinfo = core.click_direct(px, py,
-                                                  want["hwnd"] if want else None)
                 import input as inp
                 before = inp.cursor()
                 # что под точкой — для журнала
                 info = core.element_at(px, py) or {}
                 hit = info.get("hit") or {}
 
-                if direct:
-                    ok = True
-                else:
-                    # fallback: физический клик (игры, DirectInput)
-                    ok = inp.click(px, py, settle=0.05, hold=0.04)
+                # ПОРЯДОК ВАЖЕН. Обычный клик на ПК делает две вещи:
+                #   1) активирует окно (отсюда разворачивание по клику),
+                #   2) доставляет нажатие в элемент.
+                # PostMessage умеет только (2) — окно не активируется,
+                # поэтому «клик по большому окну разворачивает его» не работало.
+                # Решение: сначала поднять нужное окно и активировать его,
+                # затем кликнуть физически — тогда поведение как на ПК.
+                activated = False
+                if want:
+                    activated = core.raise_window(want["hwnd"])
+                    if activated:
+                        time.sleep(0.12)
+
+                # физический клик: активирует + доставляет нажатие
+                ok = inp.click(px, py, settle=0.04, hold=0.04)
+                direct = False
+                dinfo = None
+
+                # Если окно не удалось поднять (или клик не сработал) —
+                # пробуем прямую посылку сообщения как запасной путь.
+                if not ok:
+                    direct, dinfo = core.click_direct(
+                        px, py, want["hwnd"] if want else None)
+                    ok = direct
                 after = inp.cursor()
                 # Клик активировал окно под точкой — запоминаем его как цель,
                 # чтобы последующий ввод текста ушёл туда же. Так пользователю
@@ -887,7 +904,8 @@ class H(BaseHTTPRequestHandler):
                 self._audit(
                     f"CLICK phys={px},{py} ok={ok} "
                     f"elem={hit.get('type')}:{(hit.get('name') or '')[:30]!r} "
-                    f"direct={direct} win={(auto_target or {}).get('title','')[:28]!r} "
+                    f"activated={activated} direct={direct} "
+                    f"win={(auto_target or {}).get('title','')[:26]!r} "
                     f"cursor {before}->{after}")
                 self._send(200, json.dumps({
                     "ok": ok, "at": [px, py], "direct": direct,
