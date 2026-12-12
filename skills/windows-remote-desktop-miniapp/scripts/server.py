@@ -450,6 +450,7 @@ let target = null;
 let clicksOn = false;
 let curMon = 'all';     // 'all' | 0 | 1 ...
 let zoom = 1;           // множитель к «вписать»
+let goodRung = 0;       // с какой ступени лестницы скриншота начинать (адаптация под канал)
 let fitScale = 1;       // масштаб вписывания в вьюпорт
 let monsOpen = false;
 
@@ -561,13 +562,36 @@ document.getElementById('zout').onclick = ()=> setZoom(zoom / 1.6);
 document.getElementById('zfit').onclick = ()=> { zoom = 1; applyZoom(); stage.scrollTo({left:0,top:0}); };
 
 /* ---------- скриншот ---------- */
+async function shotFetch(qs, ms){
+  // fetch с таймаутом: без него при обрыве канала запрос висит минутами
+  const ac = new AbortController();
+  const t = setTimeout(()=>ac.abort(), ms);
+  try {
+    const r = await fetch(B + '/api/shot?' + qs + '&t=' + Date.now(), {signal: ac.signal});
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+
 async function loadShot(){
   showSpin(true);
   try{
     const monq = (curMon === 'all') ? 'all' : curMon;
-    // max=budget — сервер сам ужимает картинку под лимит канала
-    const r = await fetch(B + '/api/shot?mon=' + monq + '&max=budget&t=' + Date.now());
-    const j = await r.json();
+    // Сервер ужимает под BUDGET, но если канал режет крупное (анонимная
+    // сессия туннеля ~17 КБ) — откатываемся на заведомо лёгкие варианты.
+    // Таймаут 5 с: рабочая ступень отвечает за 0.5 с, а «резаная» висит
+    // до бесконечности — держать 12 с на каждую слишком дорого.
+    const ladder = [
+      'mon=' + monq + '&max=budget',
+      'mon=' + monq + '&max=640&q=45',
+      'mon=' + monq + '&max=480&q=38',   // ~17 КБ — граница свободной сессии
+      'mon=' + monq + '&max=400&q=36'    // ~13 КБ — проходит всегда
+    ];
+    let j = null, lastErr = null;
+    for (let i = goodRung; i < ladder.length; i++){
+      try { j = await shotFetch(ladder[i], 5000); goodRung = i; break; }
+      catch(e){ lastErr = e; }
+    }
+    if (!j) throw lastErr || new Error('no shot');
     if (j.error) { say('ошибка: ' + j.error); showSpin(false); return; }
     META = j;
     clicksOn = !!j.clicks_enabled;
