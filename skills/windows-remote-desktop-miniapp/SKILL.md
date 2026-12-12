@@ -90,7 +90,7 @@ SetCursorPos: 11/11 тестовых точек — ТОЧНО
 mkdir -p ~/AppData/Local/hermes/remoteapp && cd ~/AppData/Local/hermes/remoteapp
 # скопировать 4 файла из scripts/
 
-pip install pillow uiautomation comtypes
+установщик зависимостей: `python setup_pc_control.py` (ставит всё сам)
 # Pillow — захват/сжатие; uiautomation+comtypes — дерево элементов
 
 python start_remote.py --clicks      # с кликами
