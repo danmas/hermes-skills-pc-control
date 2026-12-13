@@ -86,7 +86,8 @@ def mouse_up(button="left"):
                  else MOUSEEVENTF_RIGHTUP)
 
 
-def drag(x0, y0, x1, y1, steps=14, step_delay=0.012, settle=0.05):
+def drag(x0, y0, x1, y1, steps=14, step_delay=0.012, settle=0.05,
+         button="left"):
     """Выделение мышью: нажать, провести, отпустить.
 
     Промежуточные перемещения ОБЯЗАТЕЛЬНЫ. Если сделать down -> SetCursorPos
@@ -94,10 +95,13 @@ def drag(x0, y0, x1, y1, steps=14, step_delay=0.012, settle=0.05):
     отслеживает движение между down и up. Windows шлёт WM_MOUSEMOVE именно
     на SetCursorPos, поэтому достаточно серии перемещений.
 
+    button: 'left' — обычное выделение текста, 'right' — перетаскивание
+    правой кнопкой (меню появляется при отпускании).
+
     Возвращает (ok, точек_перемещения).
     """
     move(x0, y0, settle)
-    if not mouse_down():
+    if not mouse_down(button):
         return False, 0
     moved = 0
     try:
@@ -112,7 +116,7 @@ def drag(x0, y0, x1, y1, steps=14, step_delay=0.012, settle=0.05):
                 time.sleep(step_delay)
         time.sleep(settle)
     finally:
-        mouse_up()
+        mouse_up(button)
     return True, moved
 
 

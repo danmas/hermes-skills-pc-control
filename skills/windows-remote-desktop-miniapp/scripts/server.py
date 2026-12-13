@@ -363,6 +363,7 @@ html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Robot
   <button id="zin">+</button>
   <button id="zout">−</button>
   <button id="zfit">⤢</button>
+  <button id="selmode" title="Протягивание выделяет текст на ПК">✥</button>
 </div>
 <button id="stop">СТОП</button>
 <button id="typebtn">⌨ Ввод</button>
@@ -782,7 +783,145 @@ stage.addEventListener('touchmove', (e)=>{
   }
 }, {passive:false});
 stage.addEventListener('touchend', ()=>{ pinch = null; }, {passive:true});
+
+/* ////////// протягивание = выделение на ПК //////////
+   Проблема: #stage — скролл-контейнер с touch-action:pan-x pan-y.
+   Одно касание с движением браузер трактует как панорамирование и НЕ
+   генерирует click, поэтому выделить текст на ПК было невозможно.
+
+   Решение: режим «выделение». В нём pan отключён (touch-action:none),
+   а жест переводится в down -> move -> up мыши на ПК.
+
+   Панорамирование остаётся доступным: двумя пальцами всегда, одним —
+   когда режим выключен. Дистанцию 12px взял как порог «это не тап»:
+   меньше — палец дрогнул, нужно оставить обычный клик. */
+let SELMODE = false;
+let selGesture = null;
+const SEL_MIN = 12;
+
+const selBtn = document.getElementById('selmode');
+
+function paintSel(){
+  selBtn.classList.toggle('on', SELMODE);
+  // touch-action:none — иначе браузер забирает жест себе и click не приходит.
+  // Пустая строка возвращает значение из CSS (pan-x pan-y).
+  stage.style.touchAction = SELMODE ? 'none' : '';
+  try{ localStorage.setItem('selmode', SELMODE ? '1' : '0'); }catch(e){}
+}
+
+try{ SELMODE = localStorage.getItem('selmode') === '1'; }catch(e){}
+paintSel();
+selBtn.onclick = ()=>{
+  SELMODE = !SELMODE;
+  paintSel();
+  say(SELMODE ? 'режим выделения: протяни по тексту'
+              : 'режим просмотра: протягивание двигает экран');
+};
+
+/* координаты картинки -> физические пиксели ПК */
+function toPhys(clientX, clientY){
+  if (!META) return null;
+  const r = shotEl.getBoundingClientRect();
+  const ix = (clientX - r.left) / r.width  * META.img.w;
+  const iy = (clientY - r.top)  / r.height * META.img.h;
+  if (ix < 0 || iy < 0 || ix > META.img.w || iy > META.img.h) return null;
+  return [Math.round(META.phys.x + ix / META.k),
+          Math.round(META.phys.y + iy / META.k)];
+}
+
+function markerRect(a, b){
+  const r = shotEl.getBoundingClientRect();
+  const x = Math.min(a.clientX, b.clientX), y = Math.min(a.clientY, b.clientY);
+  marker.style.display = 'block';
+  marker.style.left   = (x - r.left) + 'px';
+  marker.style.top    = (y - r.top)  + 'px';
+  marker.style.width  = Math.abs(b.clientX - a.clientX) + 'px';
+  marker.style.height = Math.abs(b.clientY - a.clientY) + 'px';
+  marker.style.borderRadius = '4px';
+}
+
+stage.addEventListener('touchstart', (e)=>{
+  if (!SELMODE || e.touches.length !== 1 || !META) { selGesture = null; return; }
+  const t = e.touches[0];
+  selGesture = { x: t.clientX, y: t.clientY, cx: t.clientX, cy: t.clientY,
+                 active: false };
+}, {passive:false});
+
+stage.addEventListener('touchmove', (e)=>{
+  if (!selGesture || e.touches.length !== 1) return;
+  const t = e.touches[0];
+  const dx = t.clientX - selGesture.x, dy = t.clientY - selGesture.y;
+  if (!selGesture.active && Math.hypot(dx, dy) < SEL_MIN) return;
+  selGesture.active = true;
+  e.preventDefault();            // не даём браузеру ни скроллить, ни выделять
+  selGesture.cx = t.clientX; selGesture.cy = t.clientY;
+  markerRect({clientX: selGesture.x, clientY: selGesture.y},
+             {clientX: t.clientX, clientY: t.clientY});
+}, {passive:false});
+
+stage.addEventListener('touchend', async (e)=>{
+  const g = selGesture; selGesture = null;
+  if (!g || !g.active) return;   // не жест — пусть сработает обычный тап
+  e.preventDefault();
+  if (!clicksOn) { say('клики отключены — выделение недоступно'); clearMark(); return; }
+
+  const a = toPhys(g.x, g.y);
+  const b = toPhys(g.cx, g.cy);
+  if (!a || !b) { say('точка вне экрана'); clearMark(); return; }
+
+  say('выделяю…');
+  try{
+    const r = await fetch(B + '/api/drag?x0=' + a[0] + '&y0=' + a[1]
+                        + '&x1=' + b[0] + '&y1=' + b[1], {method:'POST'});
+    const j = await r.json();
+    if (j.ok) {
+      if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.impactOccurred('medium'); }catch(e){} }
+      say('выделено на ПК');
+      setTimeout(loadShot, 250);
+    } else say(j.error || 'выделение отклонено');
+  }catch(err){ say('нет связи с ПК'); }
+  setTimeout(clearMark, 700);
+}, {passive:false});
 window.addEventListener('resize', ()=>{ layoutStage(); applyFit(); });
+
+/* ////////// двойной тап = выделить слово //////////
+   Отдельный обработчик, не трогает жест протягивания. Двойной тап по слову —
+   самый частый способ что-то скопировать, и он должен работать в любом
+   режиме: панорамирование от него не страдает (два быстрых тапа в одну
+   точку не двигают экран).
+
+   Почему через /api/drag с одинаковыми координатами: двойной клик в Windows
+   = два down/up подряд в одной точке, и приложение само выделяет слово.
+   Отдельный /api/dblclick не нужен — drag с нулевой длиной и есть двойной
+   клик, если повторить его дважды. */
+let lastTap = { t: 0, x: 0, y: 0 };
+
+stage.addEventListener('touchend', async (e)=>{
+  if (selGesture) return;                 // это было протягивание
+  if (e.touches.length || !META || !clicksOn) return;
+  const t = e.changedTouches[0];
+  if (!t) return;
+  const now = Date.now();
+  const dt = now - lastTap.t;
+  const dist = Math.hypot(t.clientX - lastTap.x, t.clientY - lastTap.y);
+  lastTap = { t: now, x: t.clientX, y: t.clientY };
+  if (!(dt > 60 && dt < 340 && dist < 30)) return;   // не двойной тап
+
+  const p = toPhys(t.clientX, t.clientY);
+  if (!p) return;
+  lastTap.t = 0;                          // третий тап не должен дать вторую пару
+  say('выделяю слово…');
+  try{
+    const r = await fetch(B + '/api/dblclick?x=' + p[0] + '&y=' + p[1],
+                          {method:'POST'});
+    const j = await r.json();
+    if (j.ok) {
+      if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.selectionChanged(); }catch(e){} }
+      say('слово выделено');
+      setTimeout(loadShot, 250);
+    } else say(j.error || 'не удалось');
+  }catch(err){ say('нет связи с ПК'); }
+}, {passive:true});
 
 /* ////////// целевое окно ////////// */
 const winsBtn   = document.getElementById('winsbtn');
@@ -1327,13 +1466,42 @@ class H(BaseHTTPRequestHandler):
                 ok = ti.press_key(vk)
                 self._audit(f"KEYPRESS {name} ok={ok}")
                 self._send(200, json.dumps({"ok": ok, "key": name}))
+            elif rest == "/api/dblclick":
+                # Двойной клик = выделить слово под курсором.
+                # Два down/up в одной точке: приложение само применит
+                # семантику выделения слова, переопределять её не нужно.
+                if not clicks_allowed():
+                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
+                           else "клики отключены (REMOTE_ALLOW_CLICK=0)")
+                    self._send(403, json.dumps({"ok": False, "error": why},
+                                               ensure_ascii=False))
+                    return
+                try:
+                    x = int(float(q.get("x", ["0"])[0]))
+                    y = int(float(q.get("y", ["0"])[0]))
+                except ValueError:
+                    self._send(400, json.dumps({"ok": False,
+                                                "error": "плохие координаты"},
+                                               ensure_ascii=False))
+                    return
+                if core.monitor_at(x, y) is None:
+                    self._send(400, json.dumps({"ok": False,
+                                                "error": "точка вне мониторов"},
+                                               ensure_ascii=False))
+                    return
+                import input as inp
+                ok = inp.double_click(x, y)
+                self._audit(f"DBLCLICK {x},{y} ok={ok}")
+                self._send(200, json.dumps({"ok": ok, "x": x, "y": y}))
+
             elif rest == "/api/drag":
                 # Выделение мышью: down -> серия move -> up.
                 # Копированием НЕ занимается — только выделяет.
                 if not clicks_allowed():
                     why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
                            else "клики отключены (REMOTE_ALLOW_CLICK=0)")
-                    self._send(403, json.dumps({"ok": False, "error": why}))
+                    self._send(403, json.dumps({"ok": False, "error": why},
+                                               ensure_ascii=False))
                     return
                 try:
                     x0 = int(float(q.get("x0", ["0"])[0]))
@@ -1341,19 +1509,32 @@ class H(BaseHTTPRequestHandler):
                     x1 = int(float(q.get("x1", ["0"])[0]))
                     y1 = int(float(q.get("y1", ["0"])[0]))
                 except ValueError:
-                    self._send(400, json.dumps({"ok": False, "error": "плохие координаты"}))
+                    self._send(400, json.dumps({"ok": False,
+                                                "error": "плохие координаты"},
+                                               ensure_ascii=False))
                     return
                 for px, py in ((x0, y0), (x1, y1)):
                     if core.monitor_at(px, py) is None:
                         self._send(400, json.dumps(
-                            {"ok": False, "error": "точка вне мониторов"}))
+                            {"ok": False, "error": "точка вне мониторов"},
+                            ensure_ascii=False))
                         return
+                # Кнопка мыши: left (выделение текста) / right (контекстное меню).
+                # Правая нужна для перетаскивания правой кнопкой — там
+                # приложение показывает меню ПРИ ОТПУСКАНИИ, поэтому важно
+                # не отпускать кнопку до запроса к пользователю. Пока не
+                # используется, но API готов.
+                button = (q.get("btn", ["left"])[0] or "left").lower()
+                if button not in ("left", "right"):
+                    button = "left"
                 import input as inp
                 t0 = time.time()
-                ok, moved = inp.drag(x0, y0, x1, y1)
+                ok, moved = inp.drag(x0, y0, x1, y1, button=button)
                 dt = round((time.time() - t0) * 1000)
-                self._audit(f"DRAG {x0},{y0}->{x1},{y1} ok={ok} steps={moved} {dt}ms")
-                self._send(200, json.dumps({"ok": ok, "steps": moved, "ms": dt}))
+                self._audit(f"DRAG {x0},{y0}->{x1},{y1} btn={button} "
+                            f"ok={ok} steps={moved} {dt}ms")
+                self._send(200, json.dumps({"ok": ok, "steps": moved,
+                                            "ms": dt, "button": button}))
 
             elif rest == "/api/copy":
                 # Ctrl+C в активном окне -> текст/файлы/картинка уже в буфере.
