@@ -74,6 +74,28 @@ def press_key(vk, settle=0.02):
     return ok
 
 
+def press_ctrl(letter, settle=0.02):
+    """Ctrl+<буква>: 'c' — копировать, 'v' — вставить, 'a' — выделить всё.
+
+    Отдельная функция, потому что комбинации Ctrl+* используются в нескольких
+    местах (копирование, вставка, выделение всего). VK берём из ASCII-кода
+    в верхнем регистре — для латинских букв это совпадает.
+    """
+    VK_CONTROL = 0x11
+    ch = (letter or "").upper()
+    if len(ch) != 1 or not ("A" <= ch <= "Z"):
+        return False
+    vk = ord(ch)
+    ok = _send_key(VK_CONTROL, 0, 0)
+    time.sleep(settle)
+    ok &= _send_key(vk, 0, 0)
+    time.sleep(settle)
+    ok &= _send_key(vk, 0, KEYEVENTF_KEYUP)
+    time.sleep(settle)
+    ok &= _send_key(VK_CONTROL, 0, KEYEVENTF_KEYUP)
+    return ok
+
+
 def type_text(text, delay=0.0, restore_clipboard=False):
     """Ввести произвольный Unicode-текст.
 

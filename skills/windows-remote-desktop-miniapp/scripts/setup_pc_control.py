@@ -82,6 +82,34 @@ def check_deps(fix: bool) -> bool:
     return ok
 
 
+def check_clipboard() -> bool:
+    """Проверить, что буфер обмена читается и пишется.
+
+    ⚠️ Это не формальность: без правильных restype у kernel32 хендлы
+    обрезаются на 64-бит, и SetClipboardData молча проваливается —
+    фича «почти работает» и это тяжело заметить.
+    """
+    try:
+        import clipboard as cb
+    except Exception as e:
+        say(f"clipboard.py не загрузился: {e}", "✗")
+        return False
+
+    probe = "setup-clipboard-probe"
+    saved = cb.get_text()
+    if not cb.set_text(probe):
+        say("буфер не пишется (SetClipboardData)", "✗")
+        return False
+    back = cb.get_text()
+    if back != probe:
+        say(f"буфер вернул не то: {back!r}", "✗")
+        return False
+    if saved:
+        cb.set_text(saved)      # вернуть пользователю его буфер
+    say("буфер обмена работает", "✓")
+    return True
+
+
 def check_tunnel(fix: bool) -> bool:
     if os.path.exists(TUNNEL_BIN):
         size = os.path.getsize(TUNNEL_BIN) // (1024 * 1024)
@@ -259,6 +287,7 @@ def main() -> int:
 
     step(4, total, "Экран и DPI")
     ok &= check_dpi()
+    ok &= check_clipboard()
     if not check_bot_token() and not args.check:
         say("без токена кнопки в Telegram не отправятся (сервер будет работать)", "!")
 

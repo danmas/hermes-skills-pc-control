@@ -24,6 +24,11 @@ sys.path.insert(0, HERE)
 
 import core  # noqa: E402  (выставляет DPI-awareness при импорте)
 
+# user32 на уровне модуля: нужен в /api/copy для GetClipboardSequenceNumber.
+# Импорт ctypes в функции — лишний шум, модуль всё равно уже загружен core.
+import ctypes as _ctypes
+u = _ctypes.windll.user32
+
 # ---------------------------------------------------------------------------
 # Настройки инстанса — config.json рядом со скриптом.
 #
@@ -309,8 +314,28 @@ html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Robot
  max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #winsbtn.set{background:rgba(46,166,255,.9);color:#04121e}
 #wins{position:fixed;inset:0;z-index:50;background:rgba(8,14,22,.97);display:none;
- flex-direction:column;padding:12px}
+  flex-direction:column;padding:12px}
 #wins.on{display:flex}
+#clippanel{position:fixed;inset:0;z-index:55;background:rgba(8,14,22,.97);display:none;
+  flex-direction:column;padding:12px;overflow:auto}
+#clippanel.on{display:flex}
+#clippanel h3{margin:2px 0 8px;font-size:14px;font-weight:600}
+#clippanel .sub{font-size:11px;opacity:.55;margin-bottom:10px}
+#clipbody{flex:1;min-height:0;overflow:auto;margin-bottom:8px}
+#clipbody pre{white-space:pre-wrap;word-break:break-word;font-size:12px;
+  background:rgba(255,255,255,.05);padding:8px;border-radius:6px;margin:0 0 8px}
+#clipbody img{max-width:100%;border-radius:6px;display:block;margin-bottom:8px}
+#clipbody .fitem{font-size:12px;padding:6px 8px;background:rgba(255,255,255,.05);
+  border-radius:6px;margin-bottom:6px;word-break:break-all}
+#clipbody .fitem b{display:block;font-size:12px;margin-bottom:2px}
+#clipbody .fitem span{opacity:.5;font-size:10px}
+.cliprow{display:flex;gap:8px;margin-bottom:8px}
+.cliprow button{flex:1}
+#cliptext{flex:1;min-width:0}
+#clipbtn{position:fixed;right:250px;bottom:calc(14px + var(--sai-bottom,0px));z-index:18;border:0;border-radius:23px;
+  background:rgba(255,255,255,.12);color:#eaf2ff;padding:11px 14px;font-size:13px;
+  font-weight:600;backdrop-filter:blur(6px)}
+#clipbtn.act{background:#2d6cdf}
 #wins h3{margin:2px 0 10px;font-size:14px;font-weight:600}
 #wins .sub{font-size:11px;opacity:.5;margin-bottom:10px}
 #winslist{flex:1;overflow:auto;-webkit-overflow-scrolling:touch}
@@ -342,6 +367,22 @@ html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Robot
 <button id="stop">СТОП</button>
 <button id="typebtn">⌨ Ввод</button>
 <button id="winsbtn">Ввод в: —</button>
+<button id="clipbtn">📋 Буфер</button>
+<div id="clippanel">
+  <h3>Буфер обмена ПК</h3>
+  <div class="sub" id="clipkind">проверяю…</div>
+  <div id="clipbody"></div>
+  <div class="cliprow">
+    <button id="clipcopy">Копировать с ПК</button>
+    <button id="clippaste">Вставить в ПК</button>
+  </div>
+  <div class="cliprow">
+    <input id="cliptext" type="text" placeholder="свой текст для вставки…"
+           autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
+    <button id="cliptextbtn">Вставить</button>
+  </div>
+  <button id="clipclose">Закрыть</button>
+</div>
 <div id="wins">
   <h3>Куда вводить</h3>
   <div class="sub">Выбери окно — его подниму перед каждым вводом и кликом</div>
@@ -857,6 +898,106 @@ document.querySelectorAll('#typewrap .row2 button').forEach(b=>{
   };
 });
 
+/* ---------- буфер обмена ---------- */
+const clipBtn   = document.getElementById('clipbtn');
+const clipPanel = document.getElementById('clippanel');
+const clipKind  = document.getElementById('clipkind');
+const clipBody  = document.getElementById('clipbody');
+const clipIn    = document.getElementById('cliptext');
+
+function clipRender(j){
+  clipBody.innerHTML = '';
+  const k = j.kind;
+  if (k === 'text'){
+    clipKind.textContent = 'текст · ' + (j.chars||0) + ' символов';
+    const pre = document.createElement('pre');
+    pre.textContent = j.text || '';
+    clipBody.appendChild(pre);
+  } else if (k === 'files'){
+    const n = (j.files||[]).length;
+    clipKind.textContent = 'файлы · ' + n + ' шт (вставляются как пути)';
+    (j.files||[]).forEach(f=>{
+      const d = document.createElement('div');
+      d.className = 'fitem';
+      const b = document.createElement('b');
+      b.textContent = f.name;
+      const s = document.createElement('span');
+      s.textContent = (f.size != null ? (f.size/1024).toFixed(0)+' КБ · ' : '')
+                    + (f.dir || '');
+      d.appendChild(b); d.appendChild(s);
+      clipBody.appendChild(d);
+    });
+  } else if (k === 'image'){
+    const im = j.image || {};
+    clipKind.textContent = 'картинка · ' + im.w + '×' + im.h
+      + ' · ' + ((im.bytes||0)/1024/1024).toFixed(1) + ' МБ на ПК';
+    if (j.preview){
+      const img = document.createElement('img');
+      img.src = j.preview;
+      clipBody.appendChild(img);
+    }
+  } else {
+    clipKind.textContent = 'буфер пуст';
+  }
+}
+
+async function clipLoad(){
+  clipKind.textContent = 'читаю буфер…';
+  try{
+    const r = await fetch(B + '/api/clip?t=' + Date.now());
+    const j = await r.json();
+    if (j.error) { clipKind.textContent = 'ошибка: ' + j.error; return; }
+    clipRender(j);
+  }catch(e){ clipKind.textContent = 'нет связи с ПК'; }
+}
+
+async function clipCopy(){
+  clipBtn.classList.add('act');
+  clipKind.textContent = 'копирую с ПК…';
+  try{
+    const r = await fetch(B + '/api/copy', {method:'POST'});
+    const j = await r.json();
+    if (!j.ok) { clipKind.textContent = j.error || 'не удалось скопировать'; return; }
+    if (j.preview || j.clip) clipRender(Object.assign({}, j.clip || {}, {preview: j.preview}));
+    else await clipLoad();
+  }catch(e){ clipKind.textContent = 'нет связи с ПК'; }
+  finally { setTimeout(()=> clipBtn.classList.remove('act'), 600); }
+}
+
+async function clipPaste(){
+  clipKind.textContent = 'вставляю в ПК…';
+  try{
+    const r = await fetch(B + '/api/paste', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'});
+    const j = await r.json();
+    clipKind.textContent = j.ok ? 'вставлено в ПК' : (j.error || 'не удалось');
+    if (j.ok) setTimeout(loadShot, 400);
+  }catch(e){ clipKind.textContent = 'нет связи с ПК'; }
+}
+
+async function clipPasteText(){
+  const t = (clipIn.value || '').trim();
+  if (!t) { clipKind.textContent = 'введи текст'; return; }
+  clipKind.textContent = 'вставляю текст…';
+  try{
+    const r = await fetch(B + '/api/paste', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({mode:'text', text: t})});
+    const j = await r.json();
+    clipKind.textContent = j.ok ? 'текст вставлен' : (j.error || 'не удалось');
+    if (j.ok) { clipIn.value = ''; setTimeout(loadShot, 400); }
+  }catch(e){ clipKind.textContent = 'нет связи с ПК'; }
+}
+
+clipBtn.onclick = ()=>{ clipPanel.classList.add('on'); clipLoad(); };
+document.getElementById('clipclose').onclick = ()=> clipPanel.classList.remove('on');
+document.getElementById('clipcopy').onclick = clipCopy;
+document.getElementById('clippaste').onclick = clipPaste;
+document.getElementById('cliptextbtn').onclick = clipPasteText;
+clipIn.addEventListener('keydown', e=>{
+  if (e.key === 'Enter') { e.preventDefault(); clipPasteText(); }
+});
+
 loadMonitors().then(()=>{
   layoutStage();
   loadWindows();
@@ -972,6 +1113,17 @@ class H(BaseHTTPRequestHandler):
                                         "dpi_mode": core.DPI_MODE,
                                         "clicks_enabled": clicks_allowed(),
                                         "panic": _panic["on"]}))
+        elif rest == "/api/clip":
+            # что в буфере ПК: текст / файлы / картинка(превью)
+            try:
+                import clipboard as cb
+                snap = cb.snapshot(
+                    preview_side=int(q.get("pside", ["400"])[0]),
+                    preview_q=int(q.get("pq", ["45"])[0]))
+                snap["clicks_enabled"] = clicks_allowed()
+                self._send(200, json.dumps(snap, ensure_ascii=False))
+            except Exception as e:
+                self._send(500, json.dumps({"error": str(e)}, ensure_ascii=False))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -1175,6 +1327,133 @@ class H(BaseHTTPRequestHandler):
                 ok = ti.press_key(vk)
                 self._audit(f"KEYPRESS {name} ok={ok}")
                 self._send(200, json.dumps({"ok": ok, "key": name}))
+            elif rest == "/api/drag":
+                # Выделение мышью: down -> серия move -> up.
+                # Копированием НЕ занимается — только выделяет.
+                if not clicks_allowed():
+                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
+                           else "клики отключены (REMOTE_ALLOW_CLICK=0)")
+                    self._send(403, json.dumps({"ok": False, "error": why}))
+                    return
+                try:
+                    x0 = int(float(q.get("x0", ["0"])[0]))
+                    y0 = int(float(q.get("y0", ["0"])[0]))
+                    x1 = int(float(q.get("x1", ["0"])[0]))
+                    y1 = int(float(q.get("y1", ["0"])[0]))
+                except ValueError:
+                    self._send(400, json.dumps({"ok": False, "error": "плохие координаты"}))
+                    return
+                for px, py in ((x0, y0), (x1, y1)):
+                    if core.monitor_at(px, py) is None:
+                        self._send(400, json.dumps(
+                            {"ok": False, "error": "точка вне мониторов"}))
+                        return
+                import input as inp
+                t0 = time.time()
+                ok, moved = inp.drag(x0, y0, x1, y1)
+                dt = round((time.time() - t0) * 1000)
+                self._audit(f"DRAG {x0},{y0}->{x1},{y1} ok={ok} steps={moved} {dt}ms")
+                self._send(200, json.dumps({"ok": ok, "steps": moved, "ms": dt}))
+
+            elif rest == "/api/copy":
+                # Ctrl+C в активном окне -> текст/файлы/картинка уже в буфере.
+                # Буфер читаем отдельным вызовом /api/clip.
+                if not clicks_allowed():
+                    self._send(403, json.dumps({"ok": False,
+                                                "error": "ввод отключён"}))
+                    return
+                okw, winfo = ensure_target()
+                if not okw:
+                    self._send(409, json.dumps({"ok": False, **winfo},
+                                               ensure_ascii=False))
+                    return
+                import typing_in as ti
+                import clipboard as cb
+                before = u.GetClipboardSequenceNumber()
+                time.sleep(0.05)
+                ok = ti.press_ctrl("c")
+                time.sleep(0.18)
+                after = u.GetClipboardSequenceNumber()
+                changed = after != before
+                snap = cb.snapshot()
+                self._audit(f"COPY ok={ok} seq {before}->{after} "
+                            f"kind={snap.get('kind')}")
+                self._send(200, json.dumps({
+                    "ok": ok, "changed": changed, "kind": snap.get("kind"),
+                    "clip": {k: v for k, v in snap.items() if k != "preview"},
+                    "preview": snap.get("preview"),
+                }, ensure_ascii=False))
+
+            elif rest == "/api/paste":
+                # Вставка в активное окно.
+                #   text  -> положить текст в буфер + Ctrl+V
+                #   image -> положить картинку в буфер + Ctrl+V
+                #   files -> положить пути в буфер (дальше Ctrl+V в Проводнике)
+                #   (без параметров) -> Ctrl+V того, что уже в буфере
+                if not clicks_allowed():
+                    self._send(403, json.dumps({"ok": False,
+                                                "error": "ввод отключён"}))
+                    return
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(ln) if ln else b""
+                try:
+                    payload = json.loads(body.decode("utf-8")) if body else {}
+                except Exception:
+                    payload = {}
+
+                import typing_in as ti
+                import clipboard as cb
+                mode = payload.get("mode") or (
+                    "text" if payload.get("text") else
+                    "files" if payload.get("files") else
+                    "image" if payload.get("image_path") else "as_is")
+                try:
+                    if mode == "text":
+                        text = payload.get("text") or ""
+                        if not text:
+                            self._send(400, json.dumps(
+                                {"ok": False, "error": "пустой текст"}))
+                            return
+                        if not cb.set_text(text):
+                            self._send(500, json.dumps(
+                                {"ok": False, "error": "не удалось записать буфер"}))
+                            return
+                    elif mode == "files":
+                        paths = payload.get("files") or []
+                        if not paths:
+                            self._send(400, json.dumps(
+                                {"ok": False, "error": "пустой список файлов"}))
+                            return
+                        if not cb.set_files(paths):
+                            self._send(500, json.dumps(
+                                {"ok": False, "error": "не удалось записать буфер"}))
+                            return
+                    elif mode == "image":
+                        path = payload.get("image_path")
+                        if not path or not os.path.exists(path):
+                            self._send(400, json.dumps(
+                                {"ok": False, "error": "нет такой картинки"}))
+                            return
+                        if not cb.set_image(path):
+                            self._send(500, json.dumps(
+                                {"ok": False, "error": "не удалось записать буфер"}))
+                            return
+                    # mode == as_is: ничего не кладём, просто жмём Ctrl+V
+
+                    time.sleep(0.12)
+                    okw, winfo = ensure_target()
+                    if not okw:
+                        self._send(409, json.dumps({"ok": False, **winfo},
+                                                   ensure_ascii=False))
+                        return
+                    ok = ti.press_ctrl("v")
+                    self._audit(f"PASTE mode={mode} ok={ok}")
+                    self._send(200, json.dumps({"ok": ok, "mode": mode},
+                                               ensure_ascii=False))
+                except Exception as e:
+                    self._send(500, json.dumps({"ok": False, "error": str(e)},
+                                               ensure_ascii=False))
+
             elif rest == "/api/panic":
                 _panic["on"] = True
                 _panic["reason"] = q.get("reason", ["manual"])[0]
