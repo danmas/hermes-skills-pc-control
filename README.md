@@ -54,8 +54,82 @@ python setup_pc_control.py --check
 python start_remote.py --clicks
 ```
 
-Скрипт поднимет сервер, туннель и отправит в Telegram кнопку с адресом.
+Скрипт поднимет сервер и отправит в Telegram кнопку с адресом. В боевом
+режиме (`"tunnel": "nginx"`) туннель не запускается — адрес берётся из
+`public_url`, а запросы идут через nginx на `.12`.
 Без `--clicks` — только просмотр экрана, без кликов и ввода.
+
+## Архитектура
+
+```
+телефон (Telegram webview)
+   │ HTTPS, LE-сертификат
+   ▼
+erv-pc.carlinkmail.ru
+   │
+   ▼
+nginx на 192.168.1.12 (Ubuntu)      proxy_pass, proxy_buffering off
+   │ LAN
+   ▼
+server.py на 192.168.1.65:8899      слушает 0.0.0.0
+   │
+   ▼
+core.py / input.py / clipboard.py   Win32: захват, клики, буфер
+```
+
+Публичные free-туннели для Mini App непригодны: pinggy отдаёт браузеру
+заглушку ~15.4 КБ (curl её не видит, поэтому замеры через curl показывают
+«всё летает»), cloudflared quick рвётся по PMTU, localhost.run душит канал.
+Рабочее решение — проксировать через уже существующий nginx.
+
+**Ключевое решение — направление соединения.** Обычно делают reverse-SSH
+(«наш ПК стучится наружу»). Здесь наоборот: `.12` сам ходит к нам по LAN,
+а наружу у него уже есть публичный вход с валидным сертификатом. Обратный
+туннель не нужен — и вместе с ним уходят MTU, троттлинг, заглушки
+и 60-минутные лимиты.
+
+Два обязательных условия:
+
+1. **Сервер слушает `0.0.0.0`, не `127.0.0.1`** — иначе `.12` получает
+   `Connection refused`. Доступ всё равно закрыт маршрутом `/s/<route>/`
+   и файрволом периметра.
+2. **`proxy_buffering off` + `proxy_read_timeout 300s`** в nginx — иначе
+   крупные скриншоты приходят рывком или обрываются.
+
+Конфиг vhost:
+
+```nginx
+server {
+    include sites-available/lets.inc;
+    listen 80;  listen [::]:80;
+    server_name erv-pc.carlinkmail.ru;
+    location / {
+        proxy_pass http://192.168.1.65:8899;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_buffering off;
+        proxy_read_timeout 300s;
+        client_max_body_size 32m;
+    }
+}
+```
+
+Затем `certbot --nginx -d erv-pc.carlinkmail.ru --redirect` — допишет
+443-блок и редирект сам. Wildcard-DNS `*.carlinkmail.ru` уже указывает
+на шлюз, так что новое имя работает без правки DNS.
+
+Замер: скриншот 124 КБ — **0.21–0.25 с** (для сравнения, pinggy: обрыв
+на 30 с). HTML 43 652 Б, JSON скриншота 165 823 Б — оба целиком.
+
+Режим включается в `config.json` без туннеля вообще:
+
+```json
+{"tunnel": "nginx", "public_url": "https://erv-pc.carlinkmail.ru"}
+```
+
+`start_remote.py` в этом режиме не запускает процесс, а берёт URL из
+`public_url` и держит демон, следя только за живостью сервера.
 
 ## Требования
 
@@ -96,7 +170,8 @@ python start_remote.py --clicks
 
 ## Безопасность
 
-- Сервер слушает только `127.0.0.1`, наружу — через HTTPS-туннель
+- Сервер слушает `0.0.0.0:8899` (нужно для прокси с `.12`) — в LAN, не в интернете.
+  Наружу единственный вход — nginx с HTTPS; порт 8899 извне закрыт файрволом
 - Все пути под секретным ключом `/s/<route>/`, остальное → 404
 - Аварийный стоп: `POST /api/panic` блокирует клики и ввод
 - Скриншоты уходят в Telegram — **не держи на экране секреты**
