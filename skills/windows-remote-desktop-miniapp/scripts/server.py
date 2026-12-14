@@ -278,29 +278,6 @@ html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Robot
  color:#fff;font-size:20px;font-weight:600;box-shadow:0 3px 12px rgba(0,0,0,.5)}
 #zoombar button:active{background:#2ea6ff}
 #zoombar button.on{background:#2ea6ff}
-/* режим «зона в буфер»: два тапа отмечают прямоугольник, он уходит в буфер ПК.
-   Кнопка живёт ВНУТРИ #zoombar (flex-колонка), поэтому position:fixed тут
-   нельзя — она вылетела бы из потока и накрыла соседние кнопки. */
-#areabtn{font-size:19px!important}
-#areabtn.on{background:#f0a13c;color:#20140a}
-#areabtn.text{background:#7a5ad6}
-#areaBadge{position:fixed;left:50%;transform:translateX(-50%);
- top:calc(52px + var(--sai-top,0px));z-index:22;display:none;
- background:rgba(240,161,60,.96);color:#20140a;font-size:12px;font-weight:700;
- padding:8px 14px;border-radius:20px;box-shadow:0 3px 14px rgba(0,0,0,.55);
- white-space:nowrap;pointer-events:none}
-#areaBadge.on{display:block}
-#areaBadge.text{background:rgba(122,90,214,.96);color:#fff}
-#abox{position:absolute;border:2px dashed #f0a13c;background:rgba(240,161,60,.12);
- border-radius:2px;pointer-events:none;display:none}
-#abox.text{border-color:#a98bf0;background:rgba(169,139,240,.12)}
-/* точка-«прицел» для выбора углов: крупнее обычной, чтобы попадать пальцем */
-#amark{position:absolute;width:30px;height:30px;transform:translate(-50%,-50%);
- pointer-events:none;display:none}
-#amark::before,#amark::after{content:'';position:absolute;background:#f0a13c;
- box-shadow:0 0 6px rgba(0,0,0,.8)}
-#amark::before{left:0;right:0;top:50%;height:2px;margin-top:-1px}
-#amark::after{top:0;bottom:0;left:50%;width:2px;margin-left:-1px}
 #stop{position:fixed;left:10px;bottom:calc(14px + var(--sai-bottom,0px));z-index:18;border:0;border-radius:23px;
  height:46px;padding:0 18px;font-size:13px;font-weight:700;color:#fff;
  background:rgba(224,85,77,.92);box-shadow:0 3px 12px rgba(0,0,0,.5)}
@@ -378,19 +355,15 @@ html,body{margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Robot
 <div id="stage">
   <div id="zoomer">
     <img id="shot" alt="">
-    <div id="abox"></div>
-    <div id="amark"></div>
     <div id="marker"></div>
     <div id="dot"></div>
   </div>
 </div>
-<div id="areaBadge"></div>
 <div id="zoombar">
   <button id="zin">+</button>
   <button id="zout">−</button>
   <button id="zfit">⤢</button>
   <button id="selmode" title="Протягивание выделяет текст на ПК">✥</button>
-  <button id="areabtn" title="Зона: два тапа — прямоугольник в буфер">▣</button>
 </div>
 <button id="stop">СТОП</button>
 <button id="typebtn">⌨ Ввод</button>
@@ -586,11 +559,6 @@ function layoutStage(){
 
   stage.style.setProperty('--stage-top', top + 'px');
   stage.style.setProperty('--stage-bottom', bottom + 'px');
-  // Плашка режима зоны живёт НАД сценой, ниже панели мониторов. Считаем от
-  // уже известного top, а не фиксированным отступом: иначе при раскрытой
-  // панели мониторов она накрывает кнопки выбора экранов.
-  const badge = document.getElementById('areaBadge');
-  if (badge) badge.style.top = (top + 6) + 'px';
   void stage.offsetHeight;   // форсируем reflow: applyFit должен видеть новый размер
 }
 
@@ -716,8 +684,6 @@ function drawMarker(rect){
 /* ---------- тап ---------- */
 shotEl.addEventListener('click', async (ev)=>{
   if (!META) return;
-  // режим зоны активен: тап выбирает угол, а не кликает по ПК
-  if (AREA.mode) return;
   const r = shotEl.getBoundingClientRect();
   const ix = Math.round((ev.clientX - r.left) / r.width  * META.img.w);
   const iy = Math.round((ev.clientY - r.top)  / r.height * META.img.h);
@@ -875,7 +841,6 @@ function markerRect(a, b){
 }
 
 stage.addEventListener('touchstart', (e)=>{
-  if (AREA.mode) { selGesture = null; return; }   // зона главнее протяжки
   if (!SELMODE || e.touches.length !== 1 || !META) { selGesture = null; return; }
   const t = e.touches[0];
   selGesture = { x: t.clientX, y: t.clientY, cx: t.clientX, cy: t.clientY,
@@ -919,174 +884,6 @@ stage.addEventListener('touchend', async (e)=>{
 }, {passive:false});
 window.addEventListener('resize', ()=>{ layoutStage(); applyFit(); });
 
-/* ////////// ЗОНА: два тапа -> прямоугольник в буфер ПК //////////
-   Зачем: протяжка (drag) на разных телефонах приходит по-разному —
-   то потоком move, то одним событием, и приложение на ПК видит выделение
-   через раз. Два ТАПА — единственный жест, одинаковый на всех клиентах.
-
-   Два режима:
-     'img'  — прямоугольник экрана кладём в буфер как КАРТИНКУ (CF_DIB).
-              ПК не трогаем вообще: ни клика, ни курсора. Работает везде,
-              включая консоль, игры и формы Delphi.
-     'text' — клик в начало + Shift+клик в конец + Ctrl+C.
-              ПК реально нажимается, поэтому только для текста.
-
-   Первый тап = угол 1, второй = угол 2 и сразу действие. Третий тап
-   начинает заново — так не нужно отдельной кнопки «сброс». */
-let AREA = { mode: null, a: null };   // null = режим выключен
-const areaBtn  = document.getElementById('areabtn');
-const areaBadge= document.getElementById('areaBadge');
-const abox     = document.getElementById('abox');
-const amark    = document.getElementById('amark');
-
-function areaPaint(){
-  const on = !!AREA.mode;
-  areaBtn.classList.toggle('on', on && AREA.mode === 'img');
-  areaBtn.classList.toggle('text', on && AREA.mode === 'text');
-  areaBadge.classList.toggle('on', on);
-  areaBadge.classList.toggle('text', on && AREA.mode === 'text');
-  abox.classList.toggle('text', on && AREA.mode === 'text');
-  if (!on) {
-    areaBadge.textContent = '';
-    abox.style.display = 'none';
-    amark.style.display = 'none';
-    return;
-  }
-  areaBadge.textContent = AREA.a
-    ? (AREA.mode === 'text'
-        ? 'ТЕКСТ · тапни КОНЕЦ' : 'КАРТИНКА · тапни ВТОРОЙ угол')
-    : (AREA.mode === 'text'
-        ? 'РЕЖИМ ТЕКСТА · тапни начало' : 'РЕЖИМ КАРТИНКИ · тапни угол');
-}
-
-/* клиентские координаты -> позиция внутри картинки (в CSS-пикселях зума) */
-function inShot(clientX, clientY){
-  const r = shotEl.getBoundingClientRect();
-  return { x: clientX - r.left, y: clientY - r.top, r };
-}
-
-function areaBox(a, b){
-  const A = inShot(a.clientX, a.clientY);
-  const B = inShot(b.clientX, b.clientY);
-  const r = A.r;
-  const x = Math.min(A.x, B.x), y = Math.min(A.y, B.y);
-  abox.style.display = 'block';
-  abox.style.left   = x + 'px';
-  abox.style.top    = y + 'px';
-  abox.style.width  = Math.abs(B.x - A.x) + 'px';
-  abox.style.height = Math.abs(B.y - A.y) + 'px';
-  return [A, B, r];
-}
-
-function areaMark(clientX, clientY){
-  const p = inShot(clientX, clientY);
-  amark.style.display = 'block';
-  amark.style.left = p.x + 'px';
-  amark.style.top  = p.y + 'px';
-}
-
-function areaOff(msg){
-  AREA = { mode: null, a: null };
-  areaPaint();
-  if (msg) say(msg);
-}
-
-areaBtn.onclick = ()=>{
-  if (!AREA.mode) {                       // выкл -> картинка
-    AREA = { mode: 'img', a: null };
-  } else if (AREA.mode === 'img') {       // картинка -> текст
-    AREA = { mode: 'text', a: null };
-  } else {                                // текст -> выкл
-    AREA = { mode: null, a: null };
-  }
-  areaPaint();
-  if (!AREA.mode) { say('режим зоны выключен'); return; }
-  say(AREA.mode === 'img'
-      ? 'зона → картинка в буфер: тапни первый угол'
-      : 'зона → текст: тапни начало выделения');
-};
-
-/* Тап в режиме зоны перехватываем ДО обычного клика: иначе каждый угол
-   был бы ещё и реальным нажатием по ПК. Клик по картинке приходит после
-   touchend, поэтому ловим на touchend и гасим click флагом. */
-let areaSwallow = false;
-stage.addEventListener('touchend', (e)=>{
-  if (!AREA.mode || !META || !clicksOn) return;
-  if (e.touches.length) return;
-  const t = e.changedTouches[0];
-  if (!t) return;
-  const p = toPhys(t.clientX, t.clientY);
-  if (!p) { say('точка вне экрана'); return; }
-  e.preventDefault();
-  areaSwallow = true;
-  setTimeout(()=>{ areaSwallow = false; }, 400);
-  areaMark(t.clientX, t.clientY);
-
-  if (!AREA.a) {                          // первый угол
-    AREA.a = { phys: p, client: { clientX: t.clientX, clientY: t.clientY } };
-    areaPaint();
-    say(AREA.mode === 'text' ? 'теперь тапни конец' : 'теперь тапни второй угол');
-    return;
-  }
-
-  const a0 = AREA.a;
-  const b  = { phys: p, client: { clientX: t.clientX, clientY: t.clientY } };
-  areaBox(a0.client, b.client);
-  const [p0x, p0y] = a0.phys, [p1x, p1y] = b.phys;
-  const mode = AREA.mode;
-
-  (async ()=>{
-    say(mode === 'text' ? 'выделяю текст…' : 'беру зону…');
-    try{
-      const qs = 'x0=' + p0x + '&y0=' + p0y + '&x1=' + p1x + '&y1=' + p1y;
-      const url = B + (mode === 'text' ? '/api/copytext?' : '/api/copyarea?') + qs;
-      const r = await fetch(url, {method:'POST'});
-      const j = await r.json();
-      if (j.ok) {
-        if (tg && tg.HapticFeedback) {
-          try{ tg.HapticFeedback.notificationOccurred('success'); }catch(e){}
-        }
-        if (mode === 'text') {
-          if (j.changed && j.kind === 'text')
-            say('текст в буфере ПК · ' + ((j.clip && j.clip.chars) || 0) + ' симв.');
-          else if (j.changed)
-            say('в буфере ПК: ' + (j.kind || 'данные'));
-          else
-            say('выделил, но Ctrl+C не сработал (консоль/игра?)');
-        } else {
-          say('зона ' + j.w + '×' + j.h + ' в буфере ПК');
-        }
-        setTimeout(loadShot, 300);
-      } else {
-        say(j.error || 'не удалось');
-      }
-    }catch(err){ say('нет связи с ПК'); }
-    setTimeout(()=>{
-      AREA.a = null;
-      areaPaint();
-      abox.style.display = 'none';
-      amark.style.display = 'none';
-      // Режим НЕ выключается — но после действия легко решить, что он
-      // сбросился. Мигаем плашкой, чтобы было видно: режим всё ещё активен.
-      if (AREA.mode) {
-        areaBadge.style.transition = 'none';
-        areaBadge.style.transform = 'translateX(-50%) scale(1.12)';
-        setTimeout(()=>{
-          areaBadge.style.transition = 'transform .35s ease';
-          areaBadge.style.transform = 'translateX(-50%) scale(1)';
-        }, 120);
-      }
-    }, 800);
-  })();
-}, {passive:false});
-
-/* Обычный тап по скриншоту — не клик по ПК, когда работает режим зоны. */
-window.addEventListener('click', (e)=>{
-  if (areaSwallow && shotEl.contains(e.target)) {
-    e.preventDefault(); e.stopPropagation();
-  }
-}, true);
-
 /* ////////// двойной тап = выделить слово //////////
    Отдельный обработчик, не трогает жест протягивания. Двойной тап по слову —
    самый частый способ что-то скопировать, и он должен работать в любом
@@ -1101,7 +898,6 @@ let lastTap = { t: 0, x: 0, y: 0 };
 
 stage.addEventListener('touchend', async (e)=>{
   if (selGesture) return;                 // это было протягивание
-  if (AREA.mode) return;                  // работает режим зоны — тапы его
   if (e.touches.length || !META || !clicksOn) return;
   const t = e.changedTouches[0];
   if (!t) return;
@@ -1357,48 +1153,6 @@ if (tg) syncViewport();
 """
 
 
-def minify_html(html):
-    """Убрать блочные комментарии /* */ и строки-комментарии //.
-
-    Зачем: страница gzip уходит в Telegram, а анонимная сессия туннеля
-    троттлит крупные ответы около 16 КБ. Без правки HTML весит 15.8 КБ —
-    в 200 байтах от обрыва, и любая новая фича его перешагивает. Вырезание
-    комментариев даёт ~14.2 КБ: запас на несколько будущих правок.
-
-    Условия безопасности: в JS этого файла нет template-литералов (бэктиков),
-    нет 'http://' и нет регексов с '/*', поэтому резать можно грубо.
-    Срезаются ТОЛЬКО целые строки, начинающиеся с //, и блоки /* */ —
-    код внутри строк не трогаем.
-    """
-    import re as _re
-    # блоки /* ... */ — в CSS и JS
-    out = _re.sub(r"/\*.*?\*/", "", html, flags=_re.S)
-    # строки, начинающиеся с // (только внутри <script>)
-    def strip_js(m):
-        body = m.group(1)
-        body = "\n".join(l for l in body.split("\n")
-                         if not l.lstrip().startswith("//"))
-        return "<script>" + body + "</script>"
-    out = _re.sub(r"<script>(.*?)</script>", strip_js, out, flags=_re.S)
-    # схлопнуть пустые строки, оставшиеся после вырезания
-    out = _re.sub(r"\n[ \t]*\n+", "\n", out)
-    return out
-
-
-HTML_MIN_CACHE = {"src": None, "out": None}
-
-
-def html_body():
-    """HTML, сжатый по комментариям. Пересобирается, если HTML изменился."""
-    if HTML_MIN_CACHE["src"] != HTML:
-        HTML_MIN_CACHE["src"] = HTML
-        try:
-            HTML_MIN_CACHE["out"] = minify_html(HTML)
-        except Exception:
-            HTML_MIN_CACHE["out"] = HTML
-    return HTML_MIN_CACHE["out"] or HTML
-
-
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 30
@@ -1423,7 +1177,7 @@ class H(BaseHTTPRequestHandler):
         if "gzip" in accepts.lower() and len(b) > 512:
             try:
                 import gzip as _gz
-                b = _gz.compress(b, 9)
+                b = _gz.compress(b, 6)
                 hdrs["Content-Encoding"] = "gzip"
                 hdrs["Vary"] = "Accept-Encoding"
             except Exception:
@@ -1456,7 +1210,7 @@ class H(BaseHTTPRequestHandler):
             return
         rest, q = r
         if rest in ("", "/", "/index.html"):
-            self._send(200, html_body(), "text/html; charset=utf-8")
+            self._send(200, HTML, "text/html; charset=utf-8")
         elif rest == "/api/shot":
             try:
                 mon = q.get("mon", ["all"])[0]
@@ -1782,152 +1536,6 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": ok, "steps": moved,
                                             "ms": dt, "button": button}))
 
-            elif rest == "/api/copyarea":
-                # ЗОНА В БУФЕР: прямоугольник экрана -> CF_DIB.
-                # ПК при этом НЕ трогаем: ни клика, ни курсора. Пользователь
-                # отмечает два угла тапами по скриншоту в приложении, сюда
-                # приходят физические координаты.
-                # Это единственный режим, который работает ВЕЗДЕ: консоль,
-                # игры, PDF, Qt/Delphi-формы — там где Ctrl+C недоступен.
-                if not clicks_allowed():
-                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
-                           else "отключено (REMOTE_ALLOW_CLICK=0)")
-                    self._send(403, json.dumps({"ok": False, "error": why},
-                                               ensure_ascii=False))
-                    return
-                try:
-                    x0 = int(float(q.get("x0", ["0"])[0]))
-                    y0 = int(float(q.get("y0", ["0"])[0]))
-                    x1 = int(float(q.get("x1", ["0"])[0]))
-                    y1 = int(float(q.get("y1", ["0"])[0]))
-                except ValueError:
-                    self._send(400, json.dumps({"ok": False,
-                                                "error": "плохие координаты"},
-                                               ensure_ascii=False))
-                    return
-                # Обрезать по границам мониторов: между экранами есть
-                # «чёрная дыра» виртуального стола, и кусок из неё бессмыслен.
-                x0, y0 = min(max(0, x0), 1 << 20), min(max(0, y0), 1 << 20)
-                for px, py in ((x0, y0), (x1, y1)):
-                    if core.monitor_at(px, py) is None:
-                        self._send(400, json.dumps(
-                            {"ok": False, "error": "точка вне мониторов"},
-                            ensure_ascii=False))
-                        return
-                w, h = abs(x1 - x0), abs(y1 - y0)
-                if w < 3 or h < 3:
-                    self._send(400, json.dumps(
-                        {"ok": False, "error": "слишком маленькая зона"},
-                        ensure_ascii=False))
-                    return
-                try:
-                    import clipboard as cb
-                    im = core.grab_region(x0, y0, x1, y1)
-                    t0 = time.time()
-                    ok = cb.set_image(im)
-                    dt = round((time.time() - t0) * 1000)
-                except Exception as e:
-                    self._send(500, json.dumps({"ok": False, "error": str(e)},
-                                               ensure_ascii=False))
-                    return
-                self._audit(f"COPYAREA {x0},{y0}->{x1},{y1} {w}x{h} -> CF_DIB ok={ok} {dt}ms")
-                self._send(200, json.dumps({
-                    "ok": ok, "w": im.size[0], "h": im.size[1],
-                    "set_ms": dt,
-                    "rect": [min(x0, x1), min(y0, y1),
-                             max(x0, x1), max(y0, y1)],
-                }, ensure_ascii=False))
-
-            elif rest == "/api/copytext":
-                # ТЕКСТОВОЕ ВЫДЕЛЕНИЕ: клик в начало -> Shift+клик в конец -> Ctrl+C.
-                # ПК при этом НАЖИМАЕТСЯ по-настоящему, поэтому режим
-                # предназначен для текстовых полей (браузер, редактор).
-                # Оба действия — клики, а не протяжка: на телефоне ДжЕСТ
-                # touchmove приходит по-разному, а тап везде одинаков.
-                if not clicks_allowed():
-                    why = ("АВАРИЙНЫЙ СТОП активен" if _panic["on"]
-                           else "отключено (REMOTE_ALLOW_CLICK=0)")
-                    self._send(403, json.dumps({"ok": False, "error": why},
-                                               ensure_ascii=False))
-                    return
-                try:
-                    x0 = int(float(q.get("x0", ["0"])[0]))
-                    y0 = int(float(q.get("y0", ["0"])[0]))
-                    x1 = int(float(q.get("x1", ["0"])[0]))
-                    y1 = int(float(q.get("y1", ["0"])[0]))
-                except ValueError:
-                    self._send(400, json.dumps({"ok": False,
-                                                "error": "плохие координаты"},
-                                               ensure_ascii=False))
-                    return
-                for px, py in ((x0, y0), (x1, y1)):
-                    if core.monitor_at(px, py) is None:
-                        self._send(400, json.dumps(
-                            {"ok": False, "error": "точка вне мониторов"},
-                            ensure_ascii=False))
-                        return
-                if abs(x1 - x0) < 2 and abs(y1 - y0) < 2:
-                    self._send(400, json.dumps(
-                        {"ok": False, "error": "начало и конец совпали"},
-                        ensure_ascii=False))
-                    return
-
-                # Окно под первой точкой — его поднимаем и делаем целью ввода,
-                # иначе Ctrl+C уйдёт в то, что случайно оказалось наверху.
-                want = None
-                try:
-                    with _lock:
-                        snap = _last.get("z") or []
-                        snap_ts = _last.get("z_ts") or 0
-                    if snap and time.time() - snap_ts < 60:
-                        want = core.window_at_in_snapshot(x0, y0, snap)
-                except Exception:
-                    pass
-                if want:
-                    core.raise_window(want["hwnd"])
-                    time.sleep(0.10)
-                    _target["hwnd"] = want["hwnd"]
-                    _target["title"] = want["title"]
-
-                import typing_in as ti
-                import clipboard as cb
-                before = u.GetClipboardSequenceNumber()
-                ok, info = ti.select_range(x0, y0, x1, y1)
-                if not ok:
-                    self._send(200, json.dumps(
-                        {"ok": False, "error": "не удалось выделить",
-                         "step": info.get("step")},
-                        ensure_ascii=False))
-                    return
-                time.sleep(0.12)
-                # Ctrl+C с ожиданием. Тяжёлые приложения (Electron, Qt-редакторы)
-                # обрабатывают нажатие не мгновенно, поэтому ждём изменения
-                # sequence number, а не фиксированную паузу. Если буфер так и
-                # не изменился — повторяем, но не больше трёх раз: иначе в
-                # консоли или игре будем спамить клавишей впустую.
-                copied = False
-                for attempt in range(3):
-                    ti.press_ctrl("c")
-                    for _ in range(12):                 # до ~360 мс на попытку
-                        time.sleep(0.03)
-                        if u.GetClipboardSequenceNumber() != before:
-                            copied = True
-                            break
-                    if copied:
-                        break
-                    time.sleep(0.10)
-                after = u.GetClipboardSequenceNumber()
-                snap = cb.snapshot()
-                self._audit(f"COPYTEXT {x0},{y0}->{x1},{y1} sel_ok={ok} "
-                            f"seq {before}->{after} kind={snap.get('kind')} "
-                            f"attempts={attempt + 1} copied={copied}")
-                self._send(200, json.dumps({
-                    "ok": True, "changed": copied,
-                    "kind": snap.get("kind"),
-                    "clip": {k: v for k, v in snap.items() if k != "preview"},
-                    "preview": snap.get("preview"),
-                }, ensure_ascii=False))
-
             elif rest == "/api/copy":
                 # Ctrl+C в активном окне -> текст/файлы/картинка уже в буфере.
                 # Буфер читаем отдельным вызовом /api/clip.
@@ -2050,7 +1658,7 @@ class _Server(ThreadingHTTPServer):
 
 
 def main():
-    srv = _Server(("0.0.0.0", PORT), H)
+    srv = _Server(("127.0.0.1", PORT), H)
     print(json.dumps({"port": PORT, "route": ROUTE, "path": f"/s/{ROUTE}/",
                       "clicks": CLICKS_ENABLED, "max_side": MAX_SIDE}), flush=True)
     srv.serve_forever()

@@ -158,15 +158,7 @@ def ensure_server(clicks, route_hint=""):
 
 
 def start_tunnel(kind, log_path):
-    """Поднять туннель. Возвращает Popen.
-
-    kind == "nginx" — туннель не нужен: nginx на .12 проксирует на нас
-    по LAN, наружу отдаётся через erv-pc.carlinkmail.ru. Возвращаем None,
-    а URL берём из config.json -> public_url.
-    """
-    if kind == "nginx":
-        print("[+] tunnel(nginx) — не нужен, отдаёт nginx на 192.168.1.12")
-        return None
+    """Поднять туннель. Возвращает Popen."""
     log = open(log_path, "w", encoding="utf-8", errors="replace")
     if kind == "pinggy":
         cmd = [ssh_bin(), "-o", "StrictHostKeyChecking=accept-new",
@@ -261,15 +253,11 @@ def main():
     first = True
     while True:
         proc = start_tunnel(kind, LOG)
-        if kind == "nginx":
-            url = str(cfg("public_url", "")).rstrip("/")
-        else:
-            url = read_url(kind, LOG)
+        url = read_url(kind, LOG)
         if not url:
             print("[!] no tunnel url")
             try:
-                if proc:
-                    proc.terminate()
+                proc.terminate()
             except Exception:
                 pass
             if not daemon:
@@ -291,15 +279,6 @@ def main():
 
         if not daemon:
             return 0
-
-        if kind == "nginx":
-            # туннеля нет — держим процесс и следим только за сервером
-            print("[=] daemon: nginx-режим, слежу за сервером")
-            while True:
-                time.sleep(30)
-                if not wait_http(f"http://127.0.0.1:{PORT}/s/{ROUTE}/api/info", 5):
-                    print("[!] сервер не отвечает")
-                    return 1
 
         # pinggy-фри живёт 60 минут → держим и перезапускаем сами
         print("[=] daemon: слежу за туннелем, перезапуск при обрыве")
